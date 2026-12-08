@@ -1,0 +1,44 @@
+{
+	"luci-app-stunpunch": {
+		"description": "Grant access to STUN Punch and its built-in edge gateway (DDNS, ACME, Reverse Proxy, Port Relay)",
+		"read": {
+			"cgi-io": [ "download" ],
+			"file": {
+				"/var/run/stunpunch/status.json": [ "read" ],
+				"/var/log/stunpunch.log": [ "read" ],
+				"/etc/stunpunch/priority": [ "read" ],
+				"/tmp/stunpunch_edge_backup.tar.gz": [ "read" ]
+			},
+			"ubus": {
+				"luci.stunpunch_edge": [
+					"status",
+					"acme_job_status",
+					"logs",
+					"diag",
+					"export_backup"
+				]
+			},
+			"uci": [ "stunpunch" ]
+		},
+		"write": {
+			"cgi-io": [ "upload" ],
+			"file": {
+				"/etc/init.d/stunpunch": [ "exec" ],
+				"/usr/sbin/stunpunchd": [ "exec" ],
+				"/tmp/stunpunch_edge_backup.tar.gz": [ "write" ],
+				"/tmp/stunpunch_edge_restore.tar.gz": [ "write" ]
+			},
+			"ubus": {
+				"luci.stunpunch_edge": [
+					"action",
+					"ddns_sync",
+					"acme_issue",
+					"acme_issue_start",
+					"save_manual_cert",
+					"import_backup"
+				]
+			},
+			"uci": [ "stunpunch" ]
+		}
+	}
+}

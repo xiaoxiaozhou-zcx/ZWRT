@@ -1,0 +1,23 @@
+#!/bin/sh
+# Sync DDNS when the LAN bridge receives the delegated IPv6 prefix.
+#
+# The LAN prefix usually arrives after the WAN interface event, so a WAN-time
+# DDNS update can still see "no active IPv6 address on br-lan" and leave the
+# record on the previous prefix until the next cron tick.  Only a DDNS sync is
+# useful on a LAN event; skip it while early boot has no global IPv6 yet.
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+[ "$INTERFACE" = "lan" ] || exit 0
+
+[ "$(uci -q get stunpunch.config.enabled)" = "1" ] || exit 0
+
+lan_dev="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+[ -n "$lan_dev" ] || lan_dev="br-lan"
+ip -6 addr show dev "$lan_dev" scope global 2>/dev/null | grep -q 'inet6 ' || exit 0
+
+(
+	sleep 2
+	/usr/libexec/stunpunch/edge-ctl ddns-sync >/dev/null 2>&1 || true
+) </dev/null >/dev/null 2>&1 &
+
+exit 0

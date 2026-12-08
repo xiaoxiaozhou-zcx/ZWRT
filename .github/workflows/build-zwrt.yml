@@ -70,13 +70,11 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Add Lucky (official standard build)
+      - name: Prepare SG350H custom integration
         working-directory: /mnt/zwrt
         run: |
-          curl -sL https://github.com/gdy666/luci-app-lucky/archive/refs/heads/main.tar.gz | tar xz
-          mkdir -p package/custom
-          cp -r luci-app-lucky-main/lucky luci-app-lucky-main/luci-app-lucky package/custom/
-          grep PKG_VERSION package/custom/lucky/Makefile | head -1
+          ./scripts/prepare-sg350h.sh
+
 
       - name: Disable stale patches (already merged upstream)
         working-directory: /mnt/zwrt
@@ -105,7 +103,7 @@ jobs:
         run: |
           cp sg350h-dualwan.config .config
           make defconfig
-          grep -E 'PACKAGE_(mwan3|lucky|tailscale|luci-app-zte-iptv)=y' .config || true
+          grep -E 'PACKAGE_(mwan3|tailscale|stunpunch|smartdns|luci-app-zte-sqm)=y' .config || true
 
       - name: Cache downloads
         uses: actions/cache@v4
@@ -145,4 +143,4 @@ jobs:
           gh release delete weekly -y --repo "$GITHUB_REPOSITORY" || true
           gh release create weekly ./* --repo "$GITHUB_REPOSITORY" --prerelease \
             --title "ZWRT SG350H 每周自动构建 $(date -u +%F)" \
-            --notes "每周自动构建（上游最新源码 + Lucky + Tailscale 1.104.7 + ZTE IPTV + 双WAN/UPnP/WOL）。刷机用 squashfs-sysupgrade.bin（保留配置）。"
+            --notes "每周自动构建（sg350h 策划分支 + SmartDNS 48.4 + stunpunch + Tailscale 1.104.7 + 双WAN/UPnP）。刷机用 squashfs-sysupgrade.bin（保留配置）。"

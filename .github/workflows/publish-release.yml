@@ -33,4 +33,4 @@ jobs:
           gh release delete weekly -y --repo "$GITHUB_REPOSITORY" || true
           gh release create weekly ./* --repo "$GITHUB_REPOSITORY" --prerelease \
             --title "ZWRT SG350H 每周构建 $(date -u +%F)" \
-            --notes "云端构建产物（构建运行 ${{ github.event.inputs.run_id }}）：最新上游源码 + Lucky 3.5.0 + Tailscale 1.104.7 + ZTE IPTV + 双WAN/UPnP/WOL。刷机用 squashfs-sysupgrade.bin（保留配置）。"
+            --notes "云端构建产物（构建运行 ${{ github.event.inputs.run_id }}）：sg350h 策划分支 + SmartDNS 48.4 + stunpunch + Tailscale 1.104.7 + 双WAN/UPnP。刷机用 squashfs-sysupgrade.bin（保留配置）。"
