@@ -1,0 +1,148 @@
+# GitHub Actions 云端编译 ZWRT（STAR SG350H，sg350h 专用分支）
+#
+# 触发方式：
+#   * 每周五 22:00 UTC（北京周六 06:00）自动编译 sg350h 策划分支
+#   * 也可在 Actions 页手动 Run workflow
+#
+# 每周自动构建成功后发布到 Releases 的滚动预发布「weekly」；
+# 手动触发仅上传 Artifact「zwrt-sg350h-dualwan」（保留 30 天）。
+#
+# 产物：
+#   *-squashfs-sysupgrade.bin   日常升级（保留配置）
+#   *-initramfs.itb             救砖/首刷（TFTP/TTL 加载，不落盘）
+
+name: Build ZWRT SG350H dual-WAN
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 22 * * 5'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout curated SG350H branch
+        run: |
+          git checkout -B build sg350h
+          git log --oneline -1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell \
+            /usr/share/gradle /usr/share/miniconda /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+          df -h / /mnt
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf \
+            python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs upx-ucl unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Move source to /mnt (spare the root disk)
+        run: |
+          sudo mkdir -p /mnt/zwrt
+          sudo chown -R "$USER" /mnt/zwrt
+          cp -a "$GITHUB_WORKSPACE/." /mnt/zwrt/
+          df -h /mnt
+
+      - name: Update & install feeds
+        working-directory: /mnt/zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add Lucky (official standard build)
+        working-directory: /mnt/zwrt
+        run: |
+          curl -sL https://github.com/gdy666/luci-app-lucky/archive/refs/heads/main.tar.gz | tar xz
+          mkdir -p package/custom
+          cp -r luci-app-lucky-main/lucky luci-app-lucky-main/luci-app-lucky package/custom/
+          grep PKG_VERSION package/custom/lucky/Makefile | head -1
+
+      - name: Disable stale patches (already merged upstream)
+        working-directory: /mnt/zwrt
+        run: |
+          rm -f tools/bc/patches/000-getopt-prototype.patch
+          rm -f package/libs/mbedtls/patches/001-*.patch package/libs/mbedtls/patches/002-*.patch
+          rm -f package/utils/ucode/patches/100-*.patch package/utils/ucode/patches/12*.patch
+          echo "stale patches removed"
+
+      - name: Bump Tailscale to 1.104.7 with Go 1.27 (security fix)
+        working-directory: /mnt/zwrt
+        run: |
+          cp -r feeds/packages/lang/golang/golang1.26 feeds/packages/lang/golang/golang1.27
+          sed -i 's/golang1\.26/golang1.27/g' feeds/packages/lang/golang/golang1.27/Makefile
+          sed -i 's/^GO_VERSION_MAJOR_MINOR:=1.26/GO_VERSION_MAJOR_MINOR:=1.27/' feeds/packages/lang/golang/golang1.27/Makefile
+          sed -i 's/^PKG_HASH:=4f668a32fbfc1132e6a881fb968c2f1dada631492a339211735fbb255a42602d/PKG_HASH:=73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099/' feeds/packages/lang/golang/golang1.27/Makefile
+          ln -sf /mnt/zwrt/feeds/packages/lang/golang/golang1.27 package/feeds/packages/golang1.27
+          sed -i 's/^GO_DEFAULT_VERSION:=1.26/GO_DEFAULT_VERSION:=1.27/' feeds/packages/lang/golang/golang-values.mk
+          sed -i 's/^PKG_VERSION:=1.98.3/PKG_VERSION:=1.104.7/' feeds/packages/net/tailscale/Makefile
+          sed -i 's/^PKG_HASH:=9283ddbbf0a21ad37c725e09ac302aa96b37f00ca4b4142c00519cf983de0aa1/PKG_HASH:=fa1c922b33d0f6db6b073800d7a62fa84081323d247b21547c63a98ed7ecac14/' feeds/packages/net/tailscale/Makefile
+          sed -i 's|PKG_BUILD_DEPENDS:=golang/host|PKG_BUILD_DEPENDS:=golang1.27/host|' feeds/packages/net/tailscale/Makefile
+          grep -E '^PKG_VERSION|^PKG_HASH' feeds/packages/net/tailscale/Makefile | head -2
+
+      - name: Configure (SG350H + dual-WAN + plugins)
+        working-directory: /mnt/zwrt
+        run: |
+          cp sg350h-dualwan.config .config
+          make defconfig
+          grep -E 'PACKAGE_(mwan3|lucky|tailscale|luci-app-zte-iptv)=y' .config || true
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: /mnt/zwrt/dl
+          key: zwrt-dl-${{ hashFiles('sg350h-dualwan.config') }}
+          restore-keys: zwrt-dl-
+
+      - name: Build
+        working-directory: /mnt/zwrt
+        run: |
+          make download -j"$(nproc)"
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp /mnt/zwrt/bin/targets/zte/zx279133/*.bin "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          cp /mnt/zwrt/bin/targets/zte/zx279133/*.itb "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          cd "$GITHUB_WORKSPACE/out" && sha256sum * > SHA256SUMS.txt
+          ls -lh "$GITHUB_WORKSPACE/out/"
+          df -h / /mnt
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-sg350h-dualwan
+          path: out/
+          retention-days: 30
+
+      - name: Publish weekly prerelease
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          gh release delete weekly -y --repo "$GITHUB_REPOSITORY" || true
+          gh release create weekly ./* --repo "$GITHUB_REPOSITORY" --prerelease \
+            --title "ZWRT SG350H 每周自动构建 $(date -u +%F)" \
+            --notes "每周自动构建（上游最新源码 + Lucky + Tailscale 1.104.7 + ZTE IPTV + 双WAN/UPnP/WOL）。刷机用 squashfs-sysupgrade.bin（保留配置）。"
