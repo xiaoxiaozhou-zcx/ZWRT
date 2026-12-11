@@ -250,7 +250,7 @@ static bool dt_uses_smac0(void)
 				if (ne->d_name[0] == '.')
 					continue;
 				if (!read_driver_basename(ne->d_name, drv, sizeof(drv)) ||
-				    strcmp(drv, "zx279133-sg351-ge") != 0)
+				    (strcmp(drv, "zx279133-ge") != 0 && strcmp(drv, "zx279133-sg351-ge") != 0))
 					continue;
 				snprintf(ofp, sizeof(ofp),
 					 "/sys/class/net/%s/device/of_node", ne->d_name);
@@ -401,6 +401,7 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 
 	if (strcmp(drv, "zx279133-pon") == 0 ||
 	    strcmp(drv, "zx279133-eth") == 0 ||
+	    strcmp(drv, "zx279133-ge") == 0 ||
 	    strcmp(drv, "zx279133-sg351-ge") == 0)
 		return true;
 

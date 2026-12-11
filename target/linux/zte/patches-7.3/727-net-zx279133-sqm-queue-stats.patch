@@ -1,6 +1,6 @@
 --- a/net/netfilter/nf_flow_table_sqm.c
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -3994,6 +3994,13 @@
+@@ -3998,6 +3998,13 @@
  			if (nf_sqm_split_active(sqm) &&
  			    nf_sqm_mark_is_explicit(raw_mark, flags))
  				return q & 7U;
@@ -14,7 +14,7 @@
  			return nf_sqm_split_active(sqm) ? 4U : nf_sqm_ct_hash_q8(flow->ct);
  		}
  	}
-@@ -4010,21 +4017,61 @@
+@@ -4014,21 +4021,61 @@
  					   u8 new_q)
  {
  	u8 old_q = 0;
@@ -83,7 +83,7 @@
  
  static __maybe_unused void nf_sqm_flow_release_probe(struct nf_sqm_net *sqm,
  				      struct flow_offload *flow)
-@@ -4268,6 +4315,7 @@
+@@ -4272,6 +4319,7 @@
  		cap_cookie = flow->sqm_cap_cookie;
  		flow->sqm_cap_id = 0;
  		flow->sqm_cap_cookie = 0;
@@ -91,7 +91,7 @@
  		was_bound = true;
  	}
  	if (flow->sqm_hw_probe) {
-@@ -4287,10 +4335,8 @@
+@@ -4291,10 +4339,8 @@
  	}
  	spin_unlock_bh(&sqm->lock);
  
@@ -103,7 +103,7 @@
  	if (had_probe)
  		atomic_dec(&sqm->active_probes);
  }
-@@ -4615,6 +4661,25 @@
+@@ -4619,6 +4665,25 @@
  		  ((u32)scope_app << 16);
  }
  
@@ -129,7 +129,7 @@
  void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
  			       u64 pkts, u64 bytes)
  {
-@@ -4751,10 +4816,10 @@
+@@ -4755,10 +4820,10 @@
  					ds_act = 2U;
  			}
  		} else {

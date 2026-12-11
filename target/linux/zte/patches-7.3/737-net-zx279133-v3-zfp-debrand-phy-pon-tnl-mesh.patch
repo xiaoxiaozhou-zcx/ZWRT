@@ -1,0 +1,5062 @@
+From: ZWRT Team <dev@zwrt.org>
+Subject: [PATCH] net: zte: zx279133: ZWRT v3.0 ZFP semantic naming, sg351 de-branding, 2.5G-PHY/PON decoupling, unified tunnel offload and FTTR+Mesh hooks
+
+Implement the ZWRT Next v3.0 architecture refactoring across the ZX279133 and
+ZX279132 NPU/PON/companion drivers:
+1. Unified ZFP_* / zfp-* semantic accelerator naming (replacing legacy D-04..D-22
+   and SG351 PPU slot prefixes while keeping compatibility aliases).
+2. De-brand shared multi-board interfaces ("zx279133-ge", ge_* conduit ops,
+   zx279133_direct_ports_bringup, ZX279133_GLB_OAM_DIRECT_VALUE, "ZTE PON" /
+   "ZTE EPON") while preserving STAR SG350H's board identity and DT fallbacks.
+3. Decouple 2.5G-PHY status/PCS handling in zx279201.c via phydev->lock-safe
+   phylib + multi-vendor C45/C22 helpers, guard internal ZX279051 GE PHY shadow
+   writes in zx279133-ge.c, and extract declarative 12-profile PON SerDes HAL
+   into zx279133-pon-serdes.c + zx279133-pon.h.
+4. Deterministically scrub PPU IRAM PC 5272..(tail_base-1) to IDLE at boot,
+   gate zfp-usb on live DT xHCI controller presence, and scrub disarmed L2B
+   slots back to IDLE.
+5. Complete hardware & multi-core RSS tunnel offload: fix single-pass 4in6 /
+   PPPoE+4in6 encapsulation on all 13 direct/PON boards (zfp-tnl @ 5716 &
+   11196), enable PPPoE+4in6 by default, add zfp-tnl-rss (5724..5747 &
+   11200..11263) for symmetric inner-IP RSS on outer protocols 4/41/47, and
+   register inet6addr_notifier in fnoffload for immediate stale IPv6/NAT66/4in6
+   flow eviction.
+6. Pre-reserve FTTR + Mesh datapath hooks: route ZX279201 UNI 56 (mini-OLT) to
+   ZFP_MESH_PC (11180..11195), isolate 802.11s MESH_POINT from WOE WLTBL while
+   exempting 4-addr WDS AP_VLAN backhaul from front-haul isolation, enforce STP
+   BR_STATE_FORWARDING on hardware L2 bridge ports, and implement <1ms roaming
+   flush ioctl ZTE_NPU_CTL_IOC_MESH_ROAM (0x0b).
+
+Signed-off-by: ZWRT Team <dev@zwrt.org>
+---
+--- a/include/uapi/linux/zte_npu_ctl.h
++++ b/include/uapi/linux/zte_npu_ctl.h
+@@ -413,4 +413,18 @@
+ 
+ #define ZTE_NPU_CTL_IOC_TUN_OP		_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0a, struct zte_npu_tun_op_req)
+ 
++/* FTTR + Mesh <1ms cross-medium roaming hardware FDB/ZCAM flush (0x0b) */
++#define ZTE_NPU_MESH_ROAM_F_ALL_BACKHAUL	(1U << 0)
++
++struct zte_npu_mesh_roam_req {
++	__u8  sta_mac[6];
++	__u16 vid;
++	__u32 new_ifindex;
++	__u32 flags;
++	__u32 flushed_fdb;
++	__u32 flushed_flows;
++};
++
++#define ZTE_NPU_CTL_IOC_MESH_ROAM	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0b, struct zte_npu_mesh_roam_req)
++
+ #endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */
+--- a/drivers/net/ethernet/zte/zx279133-lan.h
++++ b/drivers/net/ethernet/zte/zx279133-lan.h
+@@ -70,23 +70,23 @@
+ 			    bool wan);
+ 	int (*vlan_sync)(struct zx279133_lan_service *service,
+ 			 const unsigned long *vids);
+-	int (*sg351_ge_register)(struct zx279133_lan_service *service,
++	int (*ge_register)(struct zx279133_lan_service *service,
+ 				 u8 port_idx, u8 mac_idx, u8 hw_port,
+ 				 struct net_device *ndev);
+-	void (*sg351_ge_unregister)(struct zx279133_lan_service *service,
++	void (*ge_unregister)(struct zx279133_lan_service *service,
+ 				   u8 port_idx);
+-	int (*sg351_ge_open)(struct zx279133_lan_service *service, u8 port_idx);
+-	void (*sg351_ge_stop)(struct zx279133_lan_service *service, u8 port_idx);
+-	void (*sg351_ge_link_up)(struct zx279133_lan_service *service,
++	int (*ge_open)(struct zx279133_lan_service *service, u8 port_idx);
++	void (*ge_stop)(struct zx279133_lan_service *service, u8 port_idx);
++	void (*ge_link_up)(struct zx279133_lan_service *service,
+ 				 u8 mac_idx, int speed, int duplex);
+-	void (*sg351_ge_link_down)(struct zx279133_lan_service *service,
++	void (*ge_link_down)(struct zx279133_lan_service *service,
+ 				   u8 mac_idx);
+-	netdev_tx_t (*sg351_ge_xmit)(struct zx279133_lan_service *service,
++	netdev_tx_t (*ge_xmit)(struct zx279133_lan_service *service,
+ 				     struct sk_buff *skb,
+ 				     struct net_device *ndev, u8 hw_port);
+-	void __iomem *(*sg351_get_nppt_base)(struct zx279133_lan_service *service);
+-	void (*sg351_ge_rx_mode)(struct zx279133_lan_service *service);
+-	int (*sg351_ge_vlan_update)(struct zx279133_lan_service *service,
++	void __iomem *(*get_nppt_base)(struct zx279133_lan_service *service);
++	void (*ge_rx_mode)(struct zx279133_lan_service *service);
++	int (*ge_vlan_update)(struct zx279133_lan_service *service,
+ 				    __be16 proto, u16 vid, bool add);
+ };
+ 
+@@ -248,19 +248,19 @@
+ }
+ 
+ static inline void
+-zx279133_lan_service_sg351_rx_mode(struct zx279133_lan_service *service)
+-{
+-	if (service && service->ops && service->ops->sg351_ge_rx_mode)
+-		service->ops->sg351_ge_rx_mode(service);
+-}
+-
+-static inline int
+-zx279133_lan_service_sg351_vlan_update(struct zx279133_lan_service *service,
++zx279133_lan_service_ge_rx_mode(struct zx279133_lan_service *service)
++{
++	if (service && service->ops && service->ops->ge_rx_mode)
++		service->ops->ge_rx_mode(service);
++}
++
++static inline int
++zx279133_lan_service_ge_vlan_update(struct zx279133_lan_service *service,
+ 				       __be16 proto, u16 vid, bool add)
+ {
+-	if (!service || !service->ops || !service->ops->sg351_ge_vlan_update)
++	if (!service || !service->ops || !service->ops->ge_vlan_update)
+ 		return 0;
+-	return service->ops->sg351_ge_vlan_update(service, proto, vid, add);
++	return service->ops->ge_vlan_update(service, proto, vid, add);
+ }
+ 
+ static inline void
+--- a/drivers/mfd/zx279201.c
++++ b/drivers/mfd/zx279201.c
+@@ -12,6 +12,8 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_mdio.h>
++#include <linux/of_net.h>
++#include <linux/phy.h>
+ #include <linux/regmap.h>
+ #include <linux/spi/spi.h>
+ #include <linux/uaccess.h>
+@@ -418,7 +420,20 @@
+ 	return zx201_mac_configure(map, ZX201_INNERPORT_MAC, 0);
+ }
+ 
+-static int zx201_configure_rj45_phy(struct device *dev)
++static phy_interface_t zx201_get_rj45_phy_mode(struct device *dev)
++{
++	phy_interface_t iface = PHY_INTERFACE_MODE_2500BASEX;
++
++	if (!of_get_phy_mode(dev->of_node, &iface) &&
++	    (iface == PHY_INTERFACE_MODE_2500BASEX ||
++	     iface == PHY_INTERFACE_MODE_SGMII ||
++	     iface == PHY_INTERFACE_MODE_1000BASEX))
++		return iface;
++
++	return PHY_INTERFACE_MODE_2500BASEX;
++}
++
++static int zx201_configure_rj45_phy(struct device *dev, phy_interface_t iface)
+ {
+ 	struct device_node *node;
+ 	struct phy_device *phydev;
+@@ -439,7 +454,7 @@
+ 		ret = 0; /* netdev owns PHY init once attached */
+ 		goto out;
+ 	}
+-	phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
++	phydev->interface = iface;
+ 	ret = phy_init_hw(phydev);
+ 	if (ret)
+ 		goto out;
+@@ -470,7 +485,7 @@
+ 	ret = regmap_set_bits(map, ZX201_RJ45_UNI_CTRL, BIT(0));
+ 	if (ret)
+ 		return ret;
+-	/* The RTL8221B may start sending after this port is configured. */
++	/* External 2.5G PHY (RTL8221B/YT8821/GPY211/EN8811H) starts PCS sync here. */
+ 	ret = regmap_read_poll_timeout(map, ZX201_RJ45_PLL_STATUS, val,
+ 				       (val & ZX201_RJ45_PLL_LOCK) == ZX201_RJ45_PLL_LOCK,
+ 				       200, 250000);
+@@ -585,6 +600,95 @@
+ }
+ static DEVICE_ATTR_ADMIN_RO(miniolt_gpon_counters);
+ 
++static bool zx201_phy_is_realtek_2g5(const struct phy_device *phydev)
++{
++	u32 id = phydev->phy_id;
++
++	if (!id && phydev->is_c45)
++		id = phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD];
++	return (id & 0xfffffff0U) == 0x001cc840U ||
++	       (id & 0xfffffff0U) == 0x001cc830U;
++}
++
++static int zx201_c45_generic_status_locked(struct phy_device *phydev,
++					   unsigned int *speed,
++					   bool *full_duplex)
++{
++	int stat, ctrl;
++
++	stat = __phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_STAT1);
++	if (stat >= 0 && !(stat & MDIO_STAT1_LSTATUS))
++		stat = __phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_STAT1);
++	if (stat < 0)
++		return stat;
++	if (!(stat & MDIO_STAT1_LSTATUS))
++		return 0;
++
++	*full_duplex = true;
++	ctrl = __phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1);
++	if (ctrl < 0) {
++		*speed = SPEED_2500;
++		return 1;
++	}
++	if ((ctrl & MDIO_CTRL1_SPEEDSELEXT) == MDIO_CTRL1_SPEEDSELEXT) {
++		switch (ctrl & MDIO_CTRL1_SPEEDSEL) {
++		case MDIO_CTRL1_SPEED2_5G:
++			*speed = SPEED_2500;
++			break;
++		case MDIO_CTRL1_SPEED5G:
++			*speed = SPEED_5000;
++			break;
++		case MDIO_CTRL1_SPEED10G:
++			*speed = SPEED_10000;
++			break;
++		default:
++			*speed = SPEED_2500;
++			break;
++		}
++	} else if (ctrl & MDIO_PMA_CTRL1_SPEED1000) {
++		*speed = SPEED_1000;
++	} else if (ctrl & BMCR_SPEED100) {
++		*speed = SPEED_100;
++	} else {
++		*speed = SPEED_10;
++	}
++	return 1;
++}
++
++static int zx201_c22_generic_status_locked(struct phy_device *phydev,
++					   unsigned int *speed,
++					   bool *full_duplex)
++{
++	int bmsr, bmcr;
++
++	bmsr = __phy_read(phydev, MII_BMSR);
++	if (bmsr >= 0 && !(bmsr & BMSR_LSTATUS))
++		bmsr = __phy_read(phydev, MII_BMSR);
++	if (bmsr < 0)
++		return bmsr;
++	if (!(bmsr & BMSR_LSTATUS))
++		return 0;
++
++	bmcr = __phy_read(phydev, MII_BMCR);
++	if (bmcr < 0)
++		return bmcr;
++	*full_duplex = !!(bmcr & BMCR_FULLDPLX);
++	if (bmcr & BMCR_SPEED1000)
++		*speed = SPEED_1000;
++	else if (bmcr & BMCR_SPEED100)
++		*speed = SPEED_100;
++	else
++		*speed = SPEED_10;
++	return 1;
++}
++
++/*
++ * Vendor-neutral 2.5G/GE PHY link inspection:
++ * 1) Once lan1 netdev attaches via phylink/phylib, read the resolved state
++ *    under phydev->lock with zero competing MDIO page/MMD transactions
++ *    (supports RTL8221B/8226, YT8821, GPY211/215, EN8811H, 88Q2112, etc.).
++ * 2) Prior to netdev attachment, dispatch locked C45/C22 status probes.
++ */
+ static int zx201_rj45_phy_status(struct device *dev, unsigned int *speed,
+ 				bool *full_duplex)
+ {
+@@ -601,36 +705,62 @@
+ 	if (!phydev)
+ 		return -ENODEV;
+ 
+-	/* The Realtek copper link bit is latched low. */
+-	ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
+-	if (ret >= 0 && !(ret & RTL8221B_LINK_UP))
+-		ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
+-	link = ret >= 0 && (ret & RTL8221B_LINK_UP);
+-	if (link)
+-		ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_PHY_STATUS);
++	mutex_lock(&phydev->lock);
++	if (phydev->attached_dev) {
++		if (!phydev->link) {
++			ret = 0;
++		} else {
++			*speed = phydev->speed > 0 ? (unsigned int)phydev->speed : 0U;
++			*full_duplex = (phydev->duplex == DUPLEX_FULL);
++			ret = 1;
++		}
++		goto out_unlock;
++	}
++
++	if (zx201_phy_is_realtek_2g5(phydev)) {
++		ret = __phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
++		if (ret >= 0 && !(ret & RTL8221B_LINK_UP))
++			ret = __phy_read_mmd(phydev, MDIO_MMD_VEND2,
++					     RTL8221B_LINK_STATUS);
++		link = ret >= 0 && (ret & RTL8221B_LINK_UP);
++		if (link)
++			ret = __phy_read_mmd(phydev, MDIO_MMD_VEND2,
++					     RTL8221B_PHY_STATUS);
++		if (ret < 0)
++			goto out_unlock;
++		if (!link) {
++			ret = 0;
++			goto out_unlock;
++		}
++		*full_duplex = !!(ret & RTL8221B_FULL_DUPLEX);
++		switch (ret & RTL8221B_SPEED_MASK) {
++		case 0x0000:
++			*speed = SPEED_10;
++			break;
++		case 0x0010:
++			*speed = SPEED_100;
++			break;
++		case 0x0020:
++			*speed = SPEED_1000;
++			break;
++		case 0x0210:
++			*speed = SPEED_2500;
++			break;
++		default:
++			*speed = SPEED_2500;
++			break;
++		}
++		ret = 1;
++	} else if (phydev->is_c45) {
++		ret = zx201_c45_generic_status_locked(phydev, speed, full_duplex);
++	} else {
++		ret = zx201_c22_generic_status_locked(phydev, speed, full_duplex);
++	}
++
++out_unlock:
++	mutex_unlock(&phydev->lock);
+ 	put_device(&phydev->mdio.dev);
+-	if (ret < 0)
+-		return ret;
+-	if (!link)
+-		return 0;
+-
+-	*full_duplex = ret & RTL8221B_FULL_DUPLEX;
+-	switch (ret & RTL8221B_SPEED_MASK) {
+-	case 0x0000:
+-		*speed = SPEED_10;
+-		break;
+-	case 0x0010:
+-		*speed = SPEED_100;
+-		break;
+-	case 0x0020:
+-		*speed = SPEED_1000;
+-		break;
+-	case 0x0210:
+-		*speed = SPEED_2500;
+-		break;
+-	}
+-
+-	return 1;
++	return ret;
+ }
+ 
+ static ssize_t ethernet_links_show(struct device *dev,
+@@ -864,9 +994,9 @@
+ 		dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
+ 	}
+ 
+-	ret = zx201_configure_rj45_phy(&spi->dev);
+-	if (ret)
+-		return dev_err_probe(&spi->dev, ret, "RJ45 PHY 2500BASE-X setup failed\n");
++	ret = zx201_configure_rj45_phy(&spi->dev, zx201_get_rj45_phy_mode(&spi->dev));
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "RJ45 2.5G/GE PHY setup failed\n");
+ 	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
+ 	if (ret)
+ 		return ret;
+--- a/drivers/net/ethernet/zte/zx279133-ge.c
++++ b/drivers/net/ethernet/zte/zx279133-ge.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * ZTE ZX279133 direct SMAC Gigabit Ethernet port driver (STAR SG350H & peers).
++ * ZTE ZX279133 / ZX279132 direct SMAC Gigabit Ethernet port driver.
+  *
+  * Exposes physical 1G RJ45 ports (lan1..lan4 on SMAC3..SMAC0) over the shared
+  * NPPT IDM/SE/SSCH hardware datapath service.
+@@ -19,8 +19,9 @@
+ #include "zx279133-lan.h"
+ 
+ #define ZX279133_DIRECT_GE_PORTS	4
+-
+-struct sg351_ge_port {
++#define ZX279133_GE_DRV_NAME		"zx279133-ge"
++
++struct zx279133_ge_port {
+ 	struct device *dev;
+ 	struct net_device *ndev;
+ 	struct zx279133_lan_service *service;
+@@ -34,24 +35,24 @@
+ 	bool phy_started;
+ };
+ 
+-struct sg351_ge_context {
+-	struct sg351_ge_port *ports[ZX279133_DIRECT_GE_PORTS];
++struct zx279133_ge_context {
++	struct zx279133_ge_port *ports[ZX279133_DIRECT_GE_PORTS];
+ };
+ 
+-static void sg351_ge_adjust_link(struct net_device *ndev)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static void zx279133_ge_adjust_link(struct net_device *ndev)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 	struct phy_device *phydev = port->phydev;
+ 
+ 	if (!phydev || !port->service || !port->service->ops)
+ 		return;
+ 
+ 	if (phydev->link) {
+-		if (port->service->ops->sg351_ge_link_up)
+-			port->service->ops->sg351_ge_link_up(port->service,
+-							     port->mac_idx,
+-							     phydev->speed,
+-							     phydev->duplex);
++		if (port->service->ops->ge_link_up)
++			port->service->ops->ge_link_up(port->service,
++						       port->mac_idx,
++						       phydev->speed,
++						       phydev->duplex);
+ 		netif_carrier_on(ndev);
+ 		netif_tx_wake_all_queues(ndev);
+ 		netdev_info(ndev, "Link is Up - %dMbps/%s\n",
+@@ -59,29 +60,62 @@
+ 			    phydev->duplex == DUPLEX_FULL ? "Full" : "Half");
+ 	} else {
+ 		netif_carrier_off(ndev);
+-		if (port->service->ops->sg351_ge_link_down)
+-			port->service->ops->sg351_ge_link_down(port->service,
+-							       port->mac_idx);
++		if (port->service->ops->ge_link_down)
++			port->service->ops->ge_link_down(port->service,
++							 port->mac_idx);
+ 		netdev_info(ndev, "Link is Down\n");
+ 	}
+ }
+ 
+-/* Vendor phy_zxicge_init(0x1ddc8) & zte_set_gephy_enable(0x1de28) */
+-static void sg351_ge_phy_hw_init(struct phy_device *phydev)
+-{
++/*
++ * Only apply ZTE's internal ZX279051 GE PHY shadow-register init (0x17=0x2448,
++ * 0x15=0x0000) to on-die Clause-22 PHYs (MDIO addrs 10..13 without a third-party
++ * external OUI), never to external RGMII/SGMII PHYs (Realtek, Motorcomm,
++ * MaxLinear, Marvell, Airoha).
++ */
++static bool zx279133_is_internal_ge_phy(const struct phy_device *phydev,
++					phy_interface_t iface)
++{
++	u32 oui;
++
++	if (!phydev || phydev->is_c45)
++		return false;
++	if (iface != PHY_INTERFACE_MODE_INTERNAL &&
++	    iface != PHY_INTERFACE_MODE_GMII &&
++	    iface != PHY_INTERFACE_MODE_MII)
++		return false;
++
++	oui = phydev->phy_id & 0xfffffc00U;
++	if (oui == 0x001cc800U || /* Realtek */
++	    oui == 0x4f51e800U || /* Motorcomm */
++	    oui == 0x67c9dc00U || /* MaxLinear */
++	    oui == 0x01410c00U || /* Marvell */
++	    oui == 0x03a2a400U)   /* Airoha */
++		return false;
++
++	return true;
++}
++
++static void zx279133_ge_phy_hw_init(struct zx279133_ge_port *port)
++{
++	struct phy_device *phydev = port->phydev;
+ 	int bmcr;
+ 
+-	phy_write(phydev, 0x17, 0x2448);
+-	phy_write(phydev, 0x15, 0x0000);
+-	bmcr = phy_read(phydev, MII_BMCR);
+-	if (bmcr >= 0) {
+-		bmcr &= ~BMCR_PDOWN;
+-		bmcr |= BMCR_ANENABLE | BMCR_ANRESTART;
+-		phy_write(phydev, MII_BMCR, bmcr);
+-	}
+-}
+-
+-static int sg351_ge_bind_phy(struct sg351_ge_port *port)
++	if (zx279133_is_internal_ge_phy(phydev, port->interface)) {
++		phy_write(phydev, 0x17, 0x2448);
++		phy_write(phydev, 0x15, 0x0000);
++	}
++	if (!phydev->is_c45) {
++		bmcr = phy_read(phydev, MII_BMCR);
++		if (bmcr >= 0) {
++			bmcr &= ~BMCR_PDOWN;
++			bmcr |= BMCR_ANENABLE | BMCR_ANRESTART;
++			phy_write(phydev, MII_BMCR, bmcr);
++		}
++	}
++}
++
++static int zx279133_ge_bind_phy(struct zx279133_ge_port *port)
+ {
+ 	struct phy_device *phydev;
+ 	int ret;
+@@ -93,7 +127,7 @@
+ 	if (!phydev)
+ 		return -EPROBE_DEFER;
+ 
+-	ret = phy_connect_direct(port->ndev, phydev, sg351_ge_adjust_link,
++	ret = phy_connect_direct(port->ndev, phydev, zx279133_ge_adjust_link,
+ 				 port->interface);
+ 	put_device(&phydev->mdio.dev);
+ 	if (ret)
+@@ -103,29 +137,29 @@
+ 	return 0;
+ }
+ 
+-static int sg351_ge_open(struct net_device *ndev)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static int zx279133_ge_open(struct net_device *ndev)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 	int ret = 0;
+ 
+ 	if (!port->service || !port->service->ops)
+ 		return -ENETDOWN;
+ 
+ 	if (!port->phydev) {
+-		ret = sg351_ge_bind_phy(port);
++		ret = zx279133_ge_bind_phy(port);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+-	if (port->service->ops->sg351_ge_open) {
+-		ret = port->service->ops->sg351_ge_open(port->service,
+-							port->port_idx);
++	if (port->service->ops->ge_open) {
++		ret = port->service->ops->ge_open(port->service,
++						  port->port_idx);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+ 	if (port->phydev && !port->phy_started) {
+-		sg351_ge_phy_hw_init(port->phydev);
++		zx279133_ge_phy_hw_init(port);
+ 		phy_start(port->phydev);
+ 		phy_start_aneg(port->phydev);
+ 		port->phy_started = true;
+@@ -135,9 +169,9 @@
+ 	return 0;
+ }
+ 
+-static int sg351_ge_stop(struct net_device *ndev)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static int zx279133_ge_stop(struct net_device *ndev)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	netif_tx_stop_all_queues(ndev);
+ 	if (port->phydev && port->phy_started) {
+@@ -147,30 +181,30 @@
+ 	netif_carrier_off(ndev);
+ 
+ 	if (port->service && port->service->ops &&
+-	    port->service->ops->sg351_ge_stop)
+-		port->service->ops->sg351_ge_stop(port->service,
+-						  port->port_idx);
++	    port->service->ops->ge_stop)
++		port->service->ops->ge_stop(port->service,
++					    port->port_idx);
+ 
+ 	return 0;
+ }
+ 
+-static netdev_tx_t sg351_ge_xmit(struct sk_buff *skb, struct net_device *ndev)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static netdev_tx_t zx279133_ge_xmit(struct sk_buff *skb, struct net_device *ndev)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	if (unlikely(!port->service || !port->service->ops ||
+-		     !port->service->ops->sg351_ge_xmit)) {
++		     !port->service->ops->ge_xmit)) {
+ 		dev_kfree_skb_any(skb);
+ 		return NETDEV_TX_OK;
+ 	}
+ 
+-	return port->service->ops->sg351_ge_xmit(port->service, skb, ndev,
+-						 port->hw_port);
+-}
+-
+-static void sg351_ge_tx_timeout(struct net_device *ndev, unsigned int txqueue)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++	return port->service->ops->ge_xmit(port->service, skb, ndev,
++					   port->hw_port);
++}
++
++static void zx279133_ge_tx_timeout(struct net_device *ndev, unsigned int txqueue)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	if (port->service && port->service->ops &&
+ 	    port->service->ops->netdev_tx_timeout)
+@@ -178,10 +212,10 @@
+ 						      txqueue);
+ }
+ 
+-static void sg351_ge_get_stats64(struct net_device *ndev,
+-				 struct rtnl_link_stats64 *stats)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static void zx279133_ge_get_stats64(struct net_device *ndev,
++				    struct rtnl_link_stats64 *stats)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	if (port->service && port->service->ops &&
+ 	    port->service->ops->netdev_get_stats64)
+@@ -191,7 +225,7 @@
+ 		dev_get_tstats64(ndev, stats);
+ }
+ 
+-static int sg351_ge_change_mtu(struct net_device *ndev, int new_mtu)
++static int zx279133_ge_change_mtu(struct net_device *ndev, int new_mtu)
+ {
+ 	if (new_mtu < ETH_MIN_MTU || new_mtu > ZX279133_LAN_USER_MAX_MTU)
+ 		return -EINVAL;
+@@ -200,27 +234,27 @@
+ 	return 0;
+ }
+ 
+-static int sg351_ge_set_mac_address(struct net_device *ndev, void *p)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static int zx279133_ge_set_mac_address(struct net_device *ndev, void *p)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 	int ret = eth_mac_addr(ndev, p);
+ 
+ 	if (!ret)
+-		zx279133_lan_service_sg351_rx_mode(port->service);
++		zx279133_lan_service_ge_rx_mode(port->service);
+ 	return ret;
+ }
+ 
+-static void sg351_ge_set_rx_mode(struct net_device *ndev)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
+-
+-	zx279133_lan_service_sg351_rx_mode(port->service);
+-}
+-
+-static int sg351_ge_setup_tc(struct net_device *ndev,
+-			     enum tc_setup_type type, void *type_data)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static void zx279133_ge_set_rx_mode(struct net_device *ndev)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++
++	zx279133_lan_service_ge_rx_mode(port->service);
++}
++
++static int zx279133_ge_setup_tc(struct net_device *ndev,
++				enum tc_setup_type type, void *type_data)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	if (!zx279133_lan_service_valid(port->service))
+ 		return -EOPNOTSUPP;
+@@ -228,80 +262,87 @@
+ 						    type, type_data);
+ }
+ 
+-static int sg351_ge_vlan_rx_add_vid(struct net_device *ndev, __be16 proto,
+-				    u16 vid)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
+-
+-	return zx279133_lan_service_sg351_vlan_update(port->service, proto,
+-						      vid, true);
+-}
+-
+-static int sg351_ge_vlan_rx_kill_vid(struct net_device *ndev, __be16 proto,
+-				     u16 vid)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
+-
+-	return zx279133_lan_service_sg351_vlan_update(port->service, proto,
+-						      vid, false);
+-}
+-
+-static const struct net_device_ops sg351_ge_netdev_ops = {
+-	.ndo_open = sg351_ge_open,
+-	.ndo_stop = sg351_ge_stop,
+-	.ndo_start_xmit = sg351_ge_xmit,
+-	.ndo_tx_timeout = sg351_ge_tx_timeout,
+-	.ndo_get_stats64 = sg351_ge_get_stats64,
+-	.ndo_change_mtu = sg351_ge_change_mtu,
+-	.ndo_set_mac_address = sg351_ge_set_mac_address,
+-	.ndo_set_rx_mode = sg351_ge_set_rx_mode,
++static int zx279133_ge_vlan_rx_add_vid(struct net_device *ndev, __be16 proto,
++				       u16 vid)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++
++	return zx279133_lan_service_ge_vlan_update(port->service, proto,
++						   vid, true);
++}
++
++static int zx279133_ge_vlan_rx_kill_vid(struct net_device *ndev, __be16 proto,
++					u16 vid)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
++
++	return zx279133_lan_service_ge_vlan_update(port->service, proto,
++						   vid, false);
++}
++
++static const struct net_device_ops zx279133_ge_netdev_ops = {
++	.ndo_open = zx279133_ge_open,
++	.ndo_stop = zx279133_ge_stop,
++	.ndo_start_xmit = zx279133_ge_xmit,
++	.ndo_tx_timeout = zx279133_ge_tx_timeout,
++	.ndo_get_stats64 = zx279133_ge_get_stats64,
++	.ndo_change_mtu = zx279133_ge_change_mtu,
++	.ndo_set_mac_address = zx279133_ge_set_mac_address,
++	.ndo_set_rx_mode = zx279133_ge_set_rx_mode,
+ 	.ndo_validate_addr = eth_validate_addr,
+-	.ndo_setup_tc = sg351_ge_setup_tc,
+-	.ndo_vlan_rx_add_vid = sg351_ge_vlan_rx_add_vid,
+-	.ndo_vlan_rx_kill_vid = sg351_ge_vlan_rx_kill_vid,
++	.ndo_setup_tc = zx279133_ge_setup_tc,
++	.ndo_vlan_rx_add_vid = zx279133_ge_vlan_rx_add_vid,
++	.ndo_vlan_rx_kill_vid = zx279133_ge_vlan_rx_kill_vid,
+ };
+ 
+-static int sg351_ge_get_link_ksettings(struct net_device *ndev,
+-				       struct ethtool_link_ksettings *cmd)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static void zx279133_ge_get_drvinfo(struct net_device *ndev,
++				    struct ethtool_drvinfo *info)
++{
++	strscpy(info->driver, ZX279133_GE_DRV_NAME, sizeof(info->driver));
++}
++
++static int zx279133_ge_get_link_ksettings(struct net_device *ndev,
++					  struct ethtool_link_ksettings *cmd)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	if (!port->phydev)
+ 		return -ENODEV;
+ 	return phy_ethtool_get_link_ksettings(ndev, cmd);
+ }
+ 
+-static int sg351_ge_set_link_ksettings(struct net_device *ndev,
+-				       const struct ethtool_link_ksettings *cmd)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static int zx279133_ge_set_link_ksettings(struct net_device *ndev,
++					  const struct ethtool_link_ksettings *cmd)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	if (!port->phydev)
+ 		return -ENODEV;
+ 	return phy_ethtool_set_link_ksettings(ndev, cmd);
+ }
+ 
+-static u32 sg351_ge_get_link(struct net_device *ndev)
+-{
+-	struct sg351_ge_port *port = netdev_priv(ndev);
++static u32 zx279133_ge_get_link(struct net_device *ndev)
++{
++	struct zx279133_ge_port *port = netdev_priv(ndev);
+ 
+ 	return port->phydev ? port->phydev->link : 0;
+ }
+ 
+-static const struct ethtool_ops sg351_ge_ethtool_ops = {
+-	.get_link = sg351_ge_get_link,
+-	.get_link_ksettings = sg351_ge_get_link_ksettings,
+-	.set_link_ksettings = sg351_ge_set_link_ksettings,
++static const struct ethtool_ops zx279133_ge_ethtool_ops = {
++	.get_drvinfo = zx279133_ge_get_drvinfo,
++	.get_link = zx279133_ge_get_link,
++	.get_link_ksettings = zx279133_ge_get_link_ksettings,
++	.set_link_ksettings = zx279133_ge_set_link_ksettings,
+ };
+ 
+-static void sg351_ge_release_port(void *data)
+-{
+-	struct sg351_ge_port *port = data;
++static void zx279133_ge_release_port(void *data)
++{
++	struct zx279133_ge_port *port = data;
+ 
+ 	if (port->service && port->service->ops &&
+-	    port->service->ops->sg351_ge_unregister)
+-		port->service->ops->sg351_ge_unregister(port->service,
+-							port->port_idx);
++	    port->service->ops->ge_unregister)
++		port->service->ops->ge_unregister(port->service,
++						  port->port_idx);
+ 
+ 	if (port->phydev) {
+ 		if (port->phy_started) {
+@@ -317,15 +358,15 @@
+ 	}
+ }
+ 
+-static int sg351_ge_register_port(struct platform_device *pdev,
+-				  struct sg351_ge_context *ctx,
+-				  struct device_node *port_np,
+-				  struct zx279133_lan_service *service)
++static int zx279133_ge_register_port(struct platform_device *pdev,
++				     struct zx279133_ge_context *ctx,
++				     struct device_node *port_np,
++				     struct zx279133_lan_service *service)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *phy_np;
+ 	struct phy_device *phy_probe;
+-	struct sg351_ge_port *port;
++	struct zx279133_ge_port *port;
+ 	struct net_device *ndev;
+ 	phy_interface_t iface;
+ 	u32 reg;
+@@ -384,7 +425,6 @@
+ 	if (!phy_np)
+ 		return -EINVAL;
+ 
+-	/* Ensure MDIO bus has finished enumerating the PHY before netdev registration */
+ 	phy_probe = of_phy_find_device(phy_np);
+ 	if (!phy_probe) {
+ 		of_node_put(phy_np);
+@@ -403,8 +443,8 @@
+ 	SET_NETDEV_DEV(ndev, dev);
+ 	strscpy(ndev->name, name, IFNAMSIZ);
+ 	eth_hw_addr_random(ndev);
+-	ndev->netdev_ops = &sg351_ge_netdev_ops;
+-	ndev->ethtool_ops = &sg351_ge_ethtool_ops;
++	ndev->netdev_ops = &zx279133_ge_netdev_ops;
++	ndev->ethtool_ops = &zx279133_ge_ethtool_ops;
+ 	ndev->watchdog_timeo = HZ;
+ 	ndev->min_mtu = ETH_MIN_MTU;
+ 	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
+@@ -440,9 +480,9 @@
+ 
+ 	ctx->ports[port_idx] = port;
+ 
+-	if (service->ops->sg351_ge_register) {
+-		ret = service->ops->sg351_ge_register(service, port_idx,
+-						      mac_idx, hw_port, ndev);
++	if (service->ops->ge_register) {
++		ret = service->ops->ge_register(service, port_idx,
++						mac_idx, hw_port, ndev);
+ 		if (ret) {
+ 			of_node_put(port->phy_np);
+ 			port->phy_np = NULL;
+@@ -450,14 +490,7 @@
+ 		}
+ 	}
+ 
+-	/*
+-	 * Register port release BEFORE devm_register_netdev so:
+-	 * 1) a failed devm_register_netdev unwinds sg351_ge_register instead
+-	 *    of leaving a dangling ndev pointer in eth->phys_ports[], and
+-	 * 2) devres LIFO teardown unregisters/stops the netdev first before
+-	 *    disconnecting the PHY and clearing eth->phys_ports[].
+-	 */
+-	ret = devm_add_action_or_reset(dev, sg351_ge_release_port, port);
++	ret = devm_add_action_or_reset(dev, zx279133_ge_release_port, port);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -465,7 +498,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = sg351_ge_bind_phy(port);
++	ret = zx279133_ge_bind_phy(port);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "%s: failed to bind PHY\n", name);
+ 
+@@ -474,11 +507,11 @@
+ 	return 0;
+ }
+ 
+-static int sg351_ge_probe(struct platform_device *pdev)
++static int zx279133_ge_probe(struct platform_device *pdev)
+ {
+ 	struct zx279133_lan_service *service;
+ 	struct device_node *child;
+-	struct sg351_ge_context *ctx;
++	struct zx279133_ge_context *ctx;
+ 	int ret;
+ 
+ 	service = dev_get_drvdata(pdev->dev.parent);
+@@ -493,7 +526,7 @@
+ 	for_each_available_child_of_node(pdev->dev.of_node, child) {
+ 		if (!of_node_name_eq(child, "port"))
+ 			continue;
+-		ret = sg351_ge_register_port(pdev, ctx, child, service);
++		ret = zx279133_ge_register_port(pdev, ctx, child, service);
+ 		if (ret) {
+ 			of_node_put(child);
+ 			return ret;
+@@ -502,30 +535,25 @@
+ 	return 0;
+ }
+ 
+-static const struct of_device_id sg351_ge_of_match[] = {
++static const struct of_device_id zx279133_ge_of_match[] = {
+ 	{ .compatible = "zte,zx279133-direct-ge-ports" },
++	{ .compatible = "zte,zx279132-ge-ports" },
+ 	{ .compatible = "zte,zx279133-sg351-ge-ports" },
+ 	{ }
+ };
+-MODULE_DEVICE_TABLE(of, sg351_ge_of_match);
+-
+-static struct platform_driver sg351_ge_driver = {
+-	.probe = sg351_ge_probe,
++MODULE_DEVICE_TABLE(of, zx279133_ge_of_match);
++
++static struct platform_driver zx279133_ge_driver = {
++	.probe = zx279133_ge_probe,
+ 	.driver = {
+-		.name = "zx279133-sg351-ge",
+-		.of_match_table = sg351_ge_of_match,
++		.name = ZX279133_GE_DRV_NAME,
++		.of_match_table = zx279133_ge_of_match,
+ 	},
+ };
+-module_platform_driver(sg351_ge_driver);
+-
+-/*
+- * Direct SMAC GE Physical Port Topology:
+- * lan1: SMAC3 (HW Port 4, MDIO0 PHY 13)
+- * lan2: SMAC2 (HW Port 3, MDIO0 PHY 12)
+- * lan3: SMAC1 (HW Port 2, MDIO0 PHY 11)
+- * lan4: SMAC0 (HW Port 1, MDIO0 PHY 10, optional 4-GE models)
+- */
+-MODULE_DESCRIPTION("ZTE ZX279133 (STAR SG350H) direct Gigabit Ethernet port driver");
+-MODULE_AUTHOR("ZX279133 Unified Porting");
++module_platform_driver(zx279133_ge_driver);
++
++MODULE_DESCRIPTION("ZTE ZX279133/ZX279132 direct Gigabit Ethernet port driver");
++MODULE_AUTHOR("ZWRT Team");
++MODULE_ALIAS("platform:zx279133-ge");
+ MODULE_ALIAS("platform:zx279133-sg351-ge");
+ MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-pon.h
+@@ -0,0 +1,256 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ZX279133_PON_H
++#define __ZX279133_PON_H
++
++#include <linux/atomic.h>
++#include <linux/bitmap.h>
++#include <linux/debugfs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/if_vlan.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
++#include <uapi/linux/zte_pon.h>
++
++#include "zx279133.h"
++
++#define ZX279133_PON_REGID_TEXT_LEN	76
++#define ZX279133_PON_RX_RING_SIZE	64U
++#define ZX279133_PON_TX_IDLE		0x080003ffU
++
++/* Top-level PON interrupt bits at pon_base + 0x0040 / 0x0044 (1 = masked) */
++#define ZX279133_PON_IRQ_GPON		BIT(0)
++#define ZX279133_PON_IRQ_DYING_GASP	BIT(5)
++#define ZX279133_PON_IRQ_XGMAC		BIT(7)
++#define ZX279133_PON_IRQ_EPON		BIT(8)
++#define ZX279133_PON_IRQ_XEUMAC		BIT(9)
++#define ZX279133_PON_IRQ_XEDMAC		BIT(10)
++#define ZX279133_PON_IRQ_PON_LP		BIT(11)
++
++struct zx279133_pon_rx_slot {
++	u16 len;
++	u8 data[ZTE_PON_OMCI_MAX_PDU];
++};
++
++struct zx279133_pon_flow_entry {
++	u16 alloc_id;
++	u16 gem_id;
++	u16 uni_vid;
++	u16 ani_vid;
++	u8 pbit_mask;
++	u8 vlan_act;
++	u8 tcont_idx;
++	bool multicast;
++	bool aes_enable;
++};
++
++struct zx279133_pon_file_priv {
++	u32 seen_state_seq;
++	bool is_master;
++};
++
++struct zx279133_pon {
++	struct zx279133_eth *eth;
++	struct device *dev;
++	struct net_device *ndev;
++	struct miscdevice miscdev;
++	bool misc_registered;
++	struct gpio_desc *txp;
++	struct gpio_desc *opsd;
++	bool stopping;
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *pon_debugfs;
++#endif
++	void __iomem *pon_base;
++	void __iomem *pon_serdes_base;
++	void __iomem *pon_serdes_pll_base;
++	void __iomem *topcrm_base;
++	void __iomem *pinctrl_base;
++	bool is_zx279132;
++	bool use_hw_i2c0;
++
++	struct mutex config_lock;
++	struct workqueue_struct *wq;
++	struct delayed_work pon_work;
++	int irq;
++	bool irq_requested;
++	bool reinit_in_progress;
++	spinlock_t irq_lock;
++	u32 irq_enable_mask;
++	u64 irq_cnt;
++
++	atomic_t master_open;
++	u32 state_seq;
++
++	spinlock_t omci_rx_q_lock;
++	struct zx279133_pon_rx_slot *rx_ring;
++	u16 rx_head;
++	u16 rx_tail;
++	u16 rx_count;
++	u32 rx_ring_drops;
++
++	struct zte_pon_omci_cap_entry cap_ring[ZTE_PON_OMCI_CAP_RING_SIZE];
++	u32 cap_head;
++	u32 cap_count;
++	u32 cap_total;
++
++	u8 pon_mode;
++	bool pon_initialized;
++	bool disabled;
++	bool keep_txp_gpio_mux;
++	bool defer_tx_until_configured;
++	bool has_gpon_serdes_a0;
++	u32 gpon_serdes_a0;
++	bool tx_enabled;
++	bool tx_power_configured;
++	bool emergency_stop;
++	bool sf_cnt_primed;
++	u32 last_sf_cnt;
++	const char *init_stage;
++	const char *serdes_sequence;
++	int init_errno;
++	u32 init_attempts;
++	u32 first_pll_status;
++	unsigned long ranging_deadline;
++	unsigned long next_o5_wd_jiffies;
++	u32 ranging_timeouts;
++	u8 pon_onu_state;
++	u16 pon_onu_id;
++	u8 pon_sn_bytes[8];
++	u8 pon_regid_bytes[36];
++	u8 alt_regid_bytes[36];
++	u32 pon_eqd;
++	u32 pon_ploam_rx_cnt;
++	u32 pon_ploam_tx_cnt;
++	u8 pon_last_ploam_id;
++	bool sn_burst_armed;
++	u32 sn_burst_tx_cnt;
++	u8 pon_tag[8];
++	u8 custom_msk[16];
++	bool has_custom_msk;
++	u8 omci_ik[16];
++	u8 prev_omci_ik[16];
++	u8 pending_omci_ik[16];
++	bool has_prev_omci_ik;
++	u8 omci_ik_defer_pkts;
++	u8 ploam_ik[16];
++	u8 alt_ploam_ik[16];
++	u8 kek[16];
++	u8 alt_omci_ik[16];
++	u8 alt_ploam_ik_init[16];
++	u8 alt_kek[16];
++	bool has_alt_msk;
++	u8 uc_key[4][16];
++	u8 uc_key_seq[4];
++	bool uc_key_valid[4];
++	u32 key_ctrl_rx_cnt;
++	u32 key_report_tx_cnt;
++	bool keys_derived;
++	bool omci_mic_verified;
++	bool service_ready;
++	bool has_vlan_rewrite;
++	u16 last_assigned_alloc_id;
++	u16 ploam_alloc_ids[15];
++	u16 omci_configured_onu_id;
++	u32 omci_rx_cnt;
++	u32 idm_omci_rx_cnt;
++	u32 idm_omci_cb_cnt;
++	u32 idm_omci_last_word1;
++	u16 idm_omci_last_len;
++	u8 idm_omci_last_hdr[8];
++	u32 omci_tx_cnt;
++	u32 last_tx_ctrl;
++	u8 omci_active_tx_path;
++	u32 o5_last_5949c;
++	bool o5_5949c_primed;
++	u32 o5_stall_recoveries;
++	u32 deactivate_cnt;
++	u32 disable_sn_cnt;
++	u8 last_loid_auth_status;
++	u16 last_omcc_onu_id;
++	u32 last_ugem_c4;
++	u32 last_ugem_c8;
++	DECLARE_BITMAP(path_vlans, VLAN_N_VID);
++	struct zx279133_pon_flow_entry flows[ZTE_PON_MAX_FLOWS];
++	unsigned int flow_count;
++	u32 omci_fifo_recoveries;
++	spinlock_t path_lock;
++	spinlock_t omci_tx_lock;
++	spinlock_t omci_fifo_lock;
++	u8 omci_tx_scratch[ZX279133_OMCI_TX_BUF_SIZE];
++	u8 omci_rx_scratch[ZTE_PON_OMCI_MAX_PDU + 16];
++	char pon_sn[20];
++	char pon_loid[28];
++	char pon_loid_passwd[16];
++	char pon_regid[ZX279133_PON_REGID_TEXT_LEN];
++	u32 pon_reg_triggers;
++	/* EPON / 10G-EPON runtime state & diagnostic counters */
++	u16 epon_assigned_llid;
++	bool epon_connected;
++	bool epon_fec_rx_en;
++	bool epon_fec_tx_en;
++	bool epon_churning_active;
++	u8 epon_churning_key_idx;
++	unsigned long epon_silence_until;
++	unsigned long epon_last_rand_jiffies;
++	u32 epon_eop_err_cnt;
++	u32 epon_eop_err_total;
++	bool epon_eop_err_wedged;
++	u32 epon_mpcp_nack_cnt;
++	u32 epon_mpcp_dereg_cnt;
++	u32 epon_oam_rx_cnt;
++	u32 epon_oam_tx_cnt;
++	u32 epon_churning_keys_set;
++	u32 epon_last_event;
++	u32 epon_last_alarm;
++	u32 epon_last_xed_sta;
++	bool epon_usch_quiesced;
++	u8 epon_usch_quiesced_llid;
++	bool epon_usch_saved_pq_en;
++	u32 epon_usch_saved_fill[8];
++	u32 epon_usch_saved_cap[8];
++	bool epon_irq_offline;
++	bool epon_last_reg_ack_valid;
++	u32 epon_last_reg_ack;
++	u32 epon_stall_last_rx;
++	u32 epon_stall_last_reg_req;
++	u32 epon_stall_last_disgate;
++	unsigned long epon_stall_since_jiffies;
++	u8 epon_recov_stage;
++	bool epon_recov_paused;
++	u32 epon_l1_recov_cnt;
++	u32 epon_l2_recov_cnt;
++};
++
++static inline bool zx279133_pon_mode_is_epon(u8 mode)
++{
++	return mode == ZTE_PON_MODE_EPON ||
++	       mode == ZTE_PON_MODE_10GEPON_ASYM ||
++	       mode == ZTE_PON_MODE_10GEPON_SYM;
++}
++
++
++struct zx279133_pon_serdes_desc {
++	u8 mode;
++	bool is_zx279132;
++	bool is_epon;
++	u8 mac_mode;
++	u32 pll_cfg0;
++	u32 pll_cfg1;
++	const char *seq_name;
++	const u32 *profile;
++};
++
++const struct zx279133_pon_serdes_desc *
++zx279133_pon_serdes_lookup(bool is_zx279132, u8 *mode_inout);
++void zx279133_pon_serdes_isolate(struct zx279133_pon *pon);
++void zx279133_pon_serdes_unlock(struct zx279133_pon *pon);
++int zx279133_pon_serdes_apply(struct zx279133_pon *pon,
++			      const struct zx279133_pon_serdes_desc *desc,
++			      bool keep_profile, bool force,
++			      u32 saved_mux);
++
++#endif /* __ZX279133_PON_H */
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-pon-serdes.c
+@@ -0,0 +1,712 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Declarative SoC × Optical-Mode PON SerDes & PLL Hardware Abstraction Layer
++ * for ZTE ZX279133 and ZX279132 (GPON, XG-PON1, XGS-PON, EPON, 10G-EPON Asym/Sym).
++ */
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++
++#include "zx279133-pon.h"
++
++/*
++ * Vendor PON SerDes 49-word profiles for ZX279133 SoC (np_133.ko, cputype=8) (cputype=8):
++ * - mode 0: EPON (1.25G/1.25G)
++ * - mode 1: 10G-EPON Asymmetric (10.3125G/1.25G)
++ * - mode 4: 10G-EPON Symmetric (10.3125G/10.3125G)
++ * - mode 6: GPON (2.488G/1.244G)
++ * - mode 7: 10G XG-PON1 Asymmetric (9.953G/2.488G)
++ * - mode 8: 10G XGS-PON Symmetric (9.953G/9.953G)
++ */
++static const u32 zx279133_pon_gpon_profile[49] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
++	0x80000300, 0x00070000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x85a85100, 0x00000000, 0x03006b2a, 0x64002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x8028c000, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_epon_profile[49] = {
++	0xe0000004, 0x4fa840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
++	0x80000000, 0x00020000, 0x0c633830, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0xc5a85100, 0x00000000, 0x01002a2a, 0x66002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x00648091, 0x01000000, 0x00003700,
++	0xa9404000, 0x10640002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x80000007, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_xgpon_profile[49] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238520,
++	0x80000200, 0x00030000, 0x0c633830, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc100, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_xgspon_profile[49] = {
++	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238120,
++	0x80001000, 0x00020000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc500, 0x000000ff, 0x55555555,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_10gepon_asym_profile[49] = {
++	0xe0000004, 0x50a840a1, 0x013e864f, 0x0418c1f3,
++	0x0000004c, 0x00290000, 0x00ff8000, 0x00238220,
++	0x80000100, 0x00050000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x02000000, 0x4f002b2a, 0x60002220,
++	0x34000003, 0x00000d00, 0x00000080, 0x00000000,
++	0x200574a8, 0x67748093, 0x01000000, 0x40003f00,
++	0xa9404000, 0x10108002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000201c, 0x8028e100, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279133_pon_10gepon_sym_profile[49] = {
++	0xe0000004, 0x50a840a1, 0x013e864f, 0x0210c073,
++	0x00000048, 0x00000000, 0x00ff8000, 0x00238120,
++	0x80001000, 0x00020000, 0x0c633830, 0x00000e46,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a85100, 0x00000000, 0x4f002b2a, 0x60002200,
++	0x34000003, 0x00000100, 0x00000080, 0x00000000,
++	0x200554a8, 0x67748091, 0x01000000, 0x40003f00,
++	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
++	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
++	0x0000001c, 0x802dc500, 0x000000ff, 0x55555500,
++	0x55555555, 0x00555555, 0x30000818, 0x40002000,
++	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++/*
++ * Vendor ZX279132 PON SerDes 49-word profiles recovered from G7615 CT
++ * plat_132.ko (mode_*_cfg @ 0x2a88..0x3774, paired with AN1 PLL @ 0x16010000):
++ * - EPON (1.25G/1.25G):                mode_epon_cfg @ 0x2a88
++ * - 10G-EPON Asymmetric (10.3G/1.25G): mode_10g_epon_nsyn_dpll_cfg @ 0x2c50
++ * - 10G-EPON Symmetric (10.3G/10.3G):  mode_10g_epon_syn_cfg @ 0x31b0
++ * - GPON (2.488G/1.244G):              mode_gpon_cfg @ 0x33b4
++ * - 10G XG-PON1 Asymmetric (10G/2.5G): mode_xgpon_nsyn_cfg @ 0x357c
++ * - 10G XGS-PON Symmetric (10G/10G):   mode_xgpon_syn_cfg @ 0x3774
++ */
++static const u32 zx279132_pon_gpon_profile[49] = {
++	0x2af8c874, 0x41d124a0, 0x0105c787, 0x18d80200,
++	0x21965008, 0x00190002, 0x00000800, 0x00020325,
++	0x8f000000, 0x0047000a, 0x0c633930, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x03a81140, 0x00000000, 0x030068ea, 0x24092210,
++	0x00000009, 0x00000000, 0x00000080, 0x00000000,
++	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
++	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
++	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
++	0x0000001c, 0x00000000, 0xa352943f, 0x33333333,
++	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
++	0x00000000, 0x00000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279132_pon_epon_profile[49] = {
++	0x2af8c874, 0x41d124a0, 0x0105c787, 0x19000200,
++	0x21965008, 0x00190002, 0x00000800, 0x00020125,
++	0x8f000000, 0x0045000a, 0x0c633930, 0x00000007,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x03a81140, 0x00000000, 0x010058ea, 0x26292210,
++	0x00000029, 0x00000000, 0x00000080, 0x00000000,
++	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
++	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
++	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
++	0x0000001c, 0x00000000, 0xa352943f, 0x33333333,
++	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
++	0x00000000, 0x00000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279132_pon_xgpon_profile[49] = {
++	0x2af8c874, 0x41d124a0, 0x0105c787, 0x18d80200,
++	0x21965008, 0x00190002, 0x00000800, 0x00020525,
++	0x8f000300, 0x0043000a, 0x0c633930, 0x000000ab,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x05a81140, 0x00000000, 0x0f00296a, 0xa00d2210,
++	0x0000000d, 0x00000000, 0x00000080, 0x00000000,
++	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
++	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
++	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
++	0x0000001c, 0x00000100, 0xa352943f, 0x33333333,
++	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
++	0x00000000, 0x00000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279132_pon_xgspon_profile[49] = {
++	0x2af8c874, 0x41d124a0, 0x0105c787, 0x18d80200,
++	0x21965008, 0x00190002, 0x00000800, 0x00020125,
++	0x8f000300, 0x0042000a, 0x0c633930, 0x000000ab,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x04681140, 0x00000000, 0x0f00281a, 0xa00d2210,
++	0x0000000d, 0x00000000, 0x00000080, 0x00000000,
++	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
++	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
++	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
++	0x0000005c, 0x00000500, 0xa352943f, 0x33333333,
++	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
++	0x00000000, 0x00000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279132_pon_10gepon_asym_profile[49] = {
++	0x2af8c874, 0x41d124a0, 0x0145c787, 0x04000300,
++	0x21965008, 0x00190002, 0x00000800, 0x00020425,
++	0x8f000000, 0x0045000a, 0x0c633930, 0x00000aa8,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x04681140, 0x00000000, 0x8f04281a, 0xa00d2230,
++	0x0000000d, 0x00000400, 0x00000080, 0x00000000,
++	0x200554a8, 0x00002013, 0x01000000, 0x00003a00,
++	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
++	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
++	0x0000005c, 0x00000100, 0xa352943f, 0x33333333,
++	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
++	0x00000000, 0x00000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++static const u32 zx279132_pon_10gepon_sym_profile[49] = {
++	0x2af8c874, 0x41d124a0, 0x0145c787, 0x19000200,
++	0x21965008, 0x00190002, 0x00000800, 0x00020125,
++	0x8f000504, 0x0042000a, 0x0c633930, 0x00000aa8,
++	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
++	0x04681140, 0x00000000, 0x8f00281a, 0xa00d2210,
++	0x0000000d, 0x00000000, 0x00000080, 0x00000000,
++	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
++	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
++	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
++	0x0000005c, 0x00000500, 0xa352943f, 0x33333333,
++	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
++	0x00000000, 0x00000000, 0x00000080, 0x00010000,
++	0x00000000,
++};
++
++
++
++static const struct zx279133_pon_serdes_desc zx279133_pon_serdes_descs[] = {
++	/* ZX279133 (133 / 133s) 6 optical modes */
++	{
++		.mode = ZTE_PON_MODE_EPON,
++		.is_zx279132 = false,
++		.is_epon = true,
++		.mac_mode = 1,
++		.pll_cfg0 = 0x20101054U,
++		.pll_cfg1 = 0x04000000U,
++		.seq_name = "oem-epon",
++		.profile = zx279133_pon_epon_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_10GEPON_ASYM,
++		.is_zx279132 = false,
++		.is_epon = true,
++		.mac_mode = 4,
++		.pll_cfg0 = 0x20101054U,
++		.pll_cfg1 = 0x04000000U,
++		.seq_name = "oem-epon",
++		.profile = zx279133_pon_10gepon_asym_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_10GEPON_SYM,
++		.is_zx279132 = false,
++		.is_epon = true,
++		.mac_mode = 6,
++		.pll_cfg0 = 0x20101054U,
++		.pll_cfg1 = 0x04000000U,
++		.seq_name = "oem-epon",
++		.profile = zx279133_pon_10gepon_sym_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_GPON,
++		.is_zx279132 = false,
++		.is_epon = false,
++		.mac_mode = 0,
++		.pll_cfg0 = 0x00202054U,
++		.pll_cfg1 = 0x042673e2U,
++		.seq_name = "oem-gpon",
++		.profile = zx279133_pon_gpon_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_XGSPON,
++		.is_zx279132 = false,
++		.is_epon = false,
++		.mac_mode = 7,
++		.pll_cfg0 = 0x00202054U,
++		.pll_cfg1 = 0x042673e2U,
++		.seq_name = "oem-xgspon",
++		.profile = zx279133_pon_xgspon_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_XGPON,
++		.is_zx279132 = false,
++		.is_epon = false,
++		.mac_mode = 3,
++		.pll_cfg0 = 0x00202054U,
++		.pll_cfg1 = 0x042673e2U,
++		.seq_name = "oem-xgpon",
++		.profile = zx279133_pon_xgpon_profile,
++	},
++	/* ZX279132 (AN1 PLL @ 0x16010000) 6 optical modes */
++	{
++		.mode = ZTE_PON_MODE_EPON,
++		.is_zx279132 = true,
++		.is_epon = true,
++		.mac_mode = 1,
++		.pll_cfg0 = 0x00202855U,
++		.pll_cfg1 = 0x0a000000U,
++		.seq_name = "zx279132-an1",
++		.profile = zx279132_pon_epon_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_10GEPON_ASYM,
++		.is_zx279132 = true,
++		.is_epon = true,
++		.mac_mode = 4,
++		.pll_cfg0 = 0x00202855U,
++		.pll_cfg1 = 0x0a000000U,
++		.seq_name = "zx279132-an1",
++		.profile = zx279132_pon_10gepon_asym_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_10GEPON_SYM,
++		.is_zx279132 = true,
++		.is_epon = true,
++		.mac_mode = 6,
++		.pll_cfg0 = 0x00202855U,
++		.pll_cfg1 = 0x0a000000U,
++		.seq_name = "zx279132-an1",
++		.profile = zx279132_pon_10gepon_sym_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_GPON,
++		.is_zx279132 = true,
++		.is_epon = false,
++		.mac_mode = 0,
++		.pll_cfg0 = 0x20202054U,
++		.pll_cfg1 = 0x0a2673e3U,
++		.seq_name = "zx279132-an1",
++		.profile = zx279132_pon_gpon_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_XGSPON,
++		.is_zx279132 = true,
++		.is_epon = false,
++		.mac_mode = 7,
++		.pll_cfg0 = 0x20202054U,
++		.pll_cfg1 = 0x0a2673e3U,
++		.seq_name = "zx279132-an1",
++		.profile = zx279132_pon_xgspon_profile,
++	},
++	{
++		.mode = ZTE_PON_MODE_XGPON,
++		.is_zx279132 = true,
++		.is_epon = false,
++		.mac_mode = 3,
++		.pll_cfg0 = 0x20202054U,
++		.pll_cfg1 = 0x0a2673e3U,
++		.seq_name = "zx279132-an1",
++		.profile = zx279132_pon_xgpon_profile,
++	},
++};
++
++const struct zx279133_pon_serdes_desc *
++zx279133_pon_serdes_lookup(bool is_zx279132, u8 *mode_inout)
++{
++	unsigned int i;
++	u8 mode = mode_inout ? *mode_inout : ZTE_PON_MODE_XGPON;
++
++	for (i = 0; i < ARRAY_SIZE(zx279133_pon_serdes_descs); i++) {
++		const struct zx279133_pon_serdes_desc *d =
++			&zx279133_pon_serdes_descs[i];
++
++		if (d->is_zx279132 == is_zx279132 && d->mode == mode)
++			return d;
++	}
++
++	if (mode_inout)
++		*mode_inout = ZTE_PON_MODE_XGPON;
++	return is_zx279132 ? &zx279133_pon_serdes_descs[11] :
++			     &zx279133_pon_serdes_descs[5];
++}
++
++void zx279133_pon_serdes_isolate(struct zx279133_pon *pon)
++{
++	u32 val;
++
++	if (!pon || pon->is_zx279132 || !pon->pon_serdes_base ||
++	    !pon->topcrm_base)
++		return;
++	if (!(readl(pon->topcrm_base + 0x44) & BIT(0)) ||
++	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
++		return;
++
++	val = readl(pon->pon_serdes_base + 0x90);
++	writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
++	val = readl(pon->pon_serdes_base + 0x40);
++	writel(val | BIT(15), pon->pon_serdes_base + 0x40);
++	val = readl(pon->pon_serdes_base + 0x54);
++	writel(val & ~BIT(0), pon->pon_serdes_base + 0x54);
++	(void)readl(pon->pon_serdes_base + 0x54);
++}
++
++void zx279133_pon_serdes_unlock(struct zx279133_pon *pon)
++{
++	if (!pon || !pon->pon_serdes_base || !pon->topcrm_base)
++		return;
++	if (!(readl(pon->topcrm_base + 0x44) & BIT(0)) ||
++	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
++		return;
++
++	writel(readl(pon->pon_serdes_base + 0x90) & ~GENMASK(14, 13),
++	       pon->pon_serdes_base + 0x90);
++	writel(readl(pon->pon_serdes_base + 0x40) & ~BIT(15),
++	       pon->pon_serdes_base + 0x40);
++	(void)readl(pon->pon_serdes_base + 0x40);
++}
++
++static void zx279133_pon_write_serdes_profile(struct zx279133_pon *pon,
++					      const u32 *profile,
++					      bool override_a0)
++{
++	unsigned int i;
++
++	for (i = 0; i < 49; i++) {
++		u32 reg_val = profile[i];
++
++		if (override_a0 && i == 40)
++			reg_val = pon->gpon_serdes_a0;
++		writel(reg_val, pon->pon_serdes_base + i * 4);
++	}
++}
++
++static void zx279132_pon_serdes_hw_init(struct zx279133_pon *pon,
++					const struct zx279133_pon_serdes_desc *desc,
++					bool force)
++{
++	const u32 *profile = desc->profile;
++	bool epon_pll = desc->is_epon;
++	u32 cfg0 = desc->pll_cfg0;
++	u32 cfg1 = desc->pll_cfg1;
++	u32 val;
++	unsigned int i;
++	int ret;
++
++	if (!force &&
++	    (readl(pon->pon_serdes_pll_base + 0x20) & BIT(0)) &&
++	    (readl(pon->pon_serdes_base + 0xd0) & BIT(0)) &&
++	    readl(pon->topcrm_base + 0xc0) == cfg0 &&
++	    readl(pon->pon_serdes_base + 0x1c) == profile[0x1c / 4] &&
++	    readl(pon->pon_serdes_base + 0x48) == profile[0x48 / 4] &&
++	    readl(pon->pon_serdes_base + 0x94) == profile[0x94 / 4]) {
++		pon->serdes_sequence = "zx279132-retained";
++		pon->first_pll_status = readl(pon->pon_serdes_base + 0xd0);
++		return;
++	}
++
++	val = readl(pon->topcrm_base + 0x10);
++	writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
++	writel(cfg0, pon->topcrm_base + 0xc0);
++	writel(cfg1, pon->topcrm_base + 0xc4);
++	writel(cfg1 | BIT(28), pon->topcrm_base + 0xc4);
++
++	val = readl(pon->topcrm_base + 0x0c);
++	writel(val | BIT(9), pon->topcrm_base + 0x0c);
++	val = readl(pon->topcrm_base + 0x0c);
++	writel(val & ~BIT(8), pon->topcrm_base + 0x0c);
++
++	val = readl(pon->topcrm_base + 0x70);
++	writel(val & ~BIT(0), pon->topcrm_base + 0x70);
++	val = readl(pon->topcrm_base + 0x70);
++	writel(val & ~BIT(1), pon->topcrm_base + 0x70);
++	usleep_range(10000, 11000);
++	val = readl(pon->topcrm_base + 0x70);
++	writel(val | BIT(0), pon->topcrm_base + 0x70);
++	val = readl(pon->topcrm_base + 0x70);
++	writel(val | BIT(1), pon->topcrm_base + 0x70);
++	udelay(50);
++
++	writel(0xffffffffU, pon->pon_base + 0x44);
++	writel(1U, pon->pon_base + 0x80);
++
++	writel(0x2af8c074U, pon->pon_serdes_pll_base + 0x00);
++	writel(0x447424a0U, pon->pon_serdes_pll_base + 0x04);
++	writel(epon_pll ? 0x01050707U : 0x01050700U,
++	       pon->pon_serdes_pll_base + 0x08);
++	writel(0x00000107U, pon->pon_serdes_pll_base + 0x0c);
++	writel(0x00003100U, pon->pon_serdes_pll_base + 0x10);
++	writel(0x4000003aU, pon->pon_serdes_pll_base + 0x14);
++	writel(0x00000002U, pon->pon_serdes_pll_base + 0x18);
++	writel(epon_pll ? 0x00130200U : 0x00130000U,
++	       pon->pon_serdes_pll_base + 0x1c);
++	writel(0x00003101U, pon->pon_serdes_pll_base + 0x10);
++
++	if (readl_poll_timeout(pon->pon_serdes_pll_base + 0x20, val,
++			       val & BIT(0), 200, 20000))
++		dev_warn(pon->dev,
++			 "ZX279132 PON AN1 PLL lock pending (0x16010020=%#x)\n",
++			 val);
++
++	for (i = 0; i < 49; i++)
++		writel(profile[i], pon->pon_serdes_base + i * 4);
++
++	val = readl(pon->pon_serdes_base + 0x90);
++	writel((val & ~GENMASK(14, 13)) | BIT(14),
++	       pon->pon_serdes_base + 0x90);
++	val = readl(pon->pon_serdes_base + 0x40);
++	writel(val | BIT(15), pon->pon_serdes_base + 0x40);
++	val = readl(pon->pon_serdes_base + 0x7c);
++	writel(val | BIT(30), pon->pon_serdes_base + 0x7c);
++	val = readl(pon->pon_serdes_base + 0x7c);
++	writel((val & 0xc0ffffffU) | 0x15000000U, pon->pon_serdes_base + 0x7c);
++	val = readl(pon->pon_serdes_base + 0x80);
++	writel(val | BIT(12), pon->pon_serdes_base + 0x80);
++	val = readl(pon->pon_serdes_base + 0x80);
++	writel((val & 0xfffff000U) | 0x00000ff0U, pon->pon_serdes_base + 0x80);
++	val = readl(pon->pon_serdes_base + 0x80);
++	writel(val | BIT(28), pon->pon_serdes_base + 0x80);
++	val = readl(pon->pon_serdes_base + 0x80);
++	writel((val & 0xf000ffffU) | 0x0ff00000U, pon->pon_serdes_base + 0x80);
++	writel(0x00808020U, pon->pon_serdes_base + 0xb4);
++	writel(0x20200000U, pon->pon_serdes_base + 0xb0);
++	val = readl(pon->pon_serdes_base + 0x54);
++	writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++
++	pon->serdes_sequence = desc->seq_name;
++	ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
++				 val & BIT(0), 1000, 80000);
++	pon->first_pll_status = val;
++	if (ret)
++		dev_warn(pon->dev,
++			 "ZX279132 PON SerDes PLL lock pending (an1=%#x, pll=%#x, rx=%#x), continuing XGMAC init\n",
++			 readl(pon->pon_serdes_pll_base + 0x20), val,
++			 readl(pon->pon_serdes_base + 0xe4));
++}
++
++int zx279133_pon_serdes_apply(struct zx279133_pon *pon,
++			      const struct zx279133_pon_serdes_desc *desc,
++			      bool keep_profile, bool force,
++			      u32 saved_mux)
++{
++	const u32 *profile = desc->profile;
++	u32 cfg0 = desc->pll_cfg0;
++	u32 cfg1 = desc->pll_cfg1;
++	u8 mode = desc->mode;
++	bool factory_gpon = pon->has_gpon_serdes_a0 && mode == ZTE_PON_MODE_GPON;
++	unsigned int attempt, i;
++	u32 val;
++	int ret = 0;
++
++	if (pon->is_zx279132) {
++		zx279132_pon_serdes_hw_init(pon, desc, force);
++		return 0;
++	}
++
++	if (desc->is_epon) {
++		val = readl(pon->topcrm_base + 0x10);
++		writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
++		(void)readl(pon->topcrm_base + 0x10);
++
++		val = readl(pon->topcrm_base + 0xc4);
++		writel(val | BIT(28), pon->topcrm_base + 0xc4);
++		(void)readl(pon->topcrm_base + 0xc4);
++		udelay(20);
++		writel(cfg0, pon->topcrm_base + 0xc0);
++		writel(cfg1, pon->topcrm_base + 0xc4);
++		(void)readl(pon->topcrm_base + 0xc4);
++		udelay(50);
++
++		val = readl(pon->topcrm_base + 0x0c);
++		writel((val | BIT(9)) & ~BIT(8), pon->topcrm_base + 0x0c);
++		(void)readl(pon->topcrm_base + 0x0c);
++		udelay(20);
++
++		val = readl(pon->topcrm_base + 0x70);
++		writel(val & ~BIT(0), pon->topcrm_base + 0x70);
++		val = readl(pon->topcrm_base + 0x70);
++		writel(val & ~BIT(1), pon->topcrm_base + 0x70);
++		(void)readl(pon->topcrm_base + 0x70);
++		usleep_range(10000, 11000);
++		val = readl(pon->topcrm_base + 0x70);
++		writel(val | BIT(0), pon->topcrm_base + 0x70);
++		val = readl(pon->topcrm_base + 0x70);
++		writel(val | BIT(1), pon->topcrm_base + 0x70);
++		(void)readl(pon->topcrm_base + 0x70);
++		usleep_range(10000, 11000);
++
++		for (i = 0; i < 49; i++)
++			writel(profile[i], pon->pon_serdes_base + i * 4);
++
++		val = readl(pon->pon_serdes_base + 0x90);
++		writel((val & ~GENMASK(14, 13)) | BIT(14),
++		       pon->pon_serdes_base + 0x90);
++		val = readl(pon->pon_serdes_base + 0x40);
++		writel(val | BIT(15), pon->pon_serdes_base + 0x40);
++		val = readl(pon->pon_serdes_base + 0x54);
++		writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++
++		ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
++					 val & BIT(0), 2000, 500000);
++		pon->first_pll_status = val;
++		pon->serdes_sequence = ret ? "oem-epon-pending" : "oem-epon";
++		if (ret) {
++			dev_warn(pon->dev,
++				 "EPON SerDes PLL lock pending (%s, pll=%#x, rx=%#x), continuing EPON MAC init\n",
++				 pon->serdes_sequence, val,
++				 readl(pon->pon_serdes_base + 0xe4));
++			ret = 0;
++		}
++		return ret;
++	}
++
++	pon->serdes_sequence = keep_profile ? "retained" : "primary";
++	for (attempt = 0; !keep_profile && attempt < 2U; attempt++) {
++		bool legacy = (attempt == 1);
++
++		val = readl(pon->topcrm_base + 0x10);
++		writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
++		(void)readl(pon->topcrm_base + 0x10);
++
++		if (legacy) {
++			pon->serdes_sequence = "uboot-preserve";
++			writel(BIT(30) | cfg0, pon->topcrm_base + 0xc0);
++			writel(cfg1, pon->topcrm_base + 0xc4);
++			(void)readl(pon->topcrm_base + 0xc4);
++			udelay(50);
++
++			val = readl(pon->topcrm_base + 0x0c);
++			writel((val & ~GENMASK(9, 8)) | (saved_mux & GENMASK(9, 8)),
++			       pon->topcrm_base + 0x0c);
++			(void)readl(pon->topcrm_base + 0x0c);
++			udelay(20);
++			val = readl(pon->topcrm_base + 0x70);
++			writel(val & ~GENMASK(1, 0), pon->topcrm_base + 0x70);
++			(void)readl(pon->topcrm_base + 0x70);
++			usleep_range(4300, 4800);
++			val = readl(pon->topcrm_base + 0x70);
++			writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
++			(void)readl(pon->topcrm_base + 0x70);
++			usleep_range(4300, 4800);
++		} else {
++			pon->serdes_sequence = factory_gpon ?
++				"dt-gpon-a0" : desc->seq_name;
++			val = readl(pon->topcrm_base + 0xc4);
++			writel(val | BIT(28), pon->topcrm_base + 0xc4);
++			(void)readl(pon->topcrm_base + 0xc4);
++			udelay(20);
++			writel(cfg0, pon->topcrm_base + 0xc0);
++			writel(cfg1, pon->topcrm_base + 0xc4);
++			(void)readl(pon->topcrm_base + 0xc4);
++			udelay(50);
++
++			val = readl(pon->topcrm_base + 0x0c);
++			writel(val | BIT(9), pon->topcrm_base + 0x0c);
++			val = readl(pon->topcrm_base + 0x0c);
++			writel(val & ~BIT(8), pon->topcrm_base + 0x0c);
++			(void)readl(pon->topcrm_base + 0x0c);
++			udelay(20);
++
++			val = readl(pon->topcrm_base + 0x70);
++			writel(val & ~BIT(0), pon->topcrm_base + 0x70);
++			val = readl(pon->topcrm_base + 0x70);
++			writel(val & ~BIT(1), pon->topcrm_base + 0x70);
++			(void)readl(pon->topcrm_base + 0x70);
++			usleep_range(10000, 11000);
++			val = readl(pon->topcrm_base + 0x70);
++			writel(val | BIT(0), pon->topcrm_base + 0x70);
++			val = readl(pon->topcrm_base + 0x70);
++			writel(val | BIT(1), pon->topcrm_base + 0x70);
++			(void)readl(pon->topcrm_base + 0x70);
++			usleep_range(10000, 11000);
++		}
++
++		zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
++
++		val = readl(pon->pon_serdes_base + 0x90);
++		writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
++		val = readl(pon->pon_serdes_base + 0x40);
++		writel(val | BIT(15), pon->pon_serdes_base + 0x40);
++		val = readl(pon->pon_serdes_base + 0x54);
++		writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++
++		ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
++					 val & BIT(0), 1000,
++					 factory_gpon ? 2000000 :
++					 (mode == ZTE_PON_MODE_GPON ?
++					  500000 : 250000));
++		if (!attempt)
++			pon->first_pll_status = val;
++		if (!ret)
++			break;
++	}
++	if (ret) {
++		writel(BIT(30) | cfg0, pon->topcrm_base + 0xc0);
++		writel(cfg1, pon->topcrm_base + 0xc4);
++		(void)readl(pon->topcrm_base + 0xc4);
++		udelay(50);
++		val = readl(pon->topcrm_base + 0x0c);
++		writel((val & ~GENMASK(9, 8)) | (saved_mux & GENMASK(9, 8)),
++		       pon->topcrm_base + 0x0c);
++		val = readl(pon->topcrm_base + 0x70);
++		writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
++		(void)readl(pon->topcrm_base + 0x70);
++		usleep_range(4300, 4800);
++		zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
++		val = readl(pon->pon_serdes_base + 0x90);
++		writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
++		val = readl(pon->pon_serdes_base + 0x40);
++		writel(val | BIT(15), pon->pon_serdes_base + 0x40);
++		val = readl(pon->pon_serdes_base + 0x54);
++		writel(val | BIT(0), pon->pon_serdes_base + 0x54);
++		ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
++					 val & BIT(0), 2000, 250000);
++		pon->serdes_sequence = ret ? "uboot-fallback-pending" :
++					     "uboot-fallback";
++		if (ret) {
++			dev_warn(pon->dev,
++				 "PON SerDes PLL lock bit pending (%s, pll=%#x, rx=%#x), continuing XGMAC init\n",
++				 pon->serdes_sequence, val,
++				 readl(pon->pon_serdes_base + 0xe4));
++			ret = 0;
++		}
++	}
++	return ret;
++}
+--- a/drivers/net/ethernet/zte/zx279133-pon.c
++++ b/drivers/net/ethernet/zte/zx279133-pon.c
+@@ -44,223 +44,7 @@
+ #include <linux/workqueue.h>
+ #include <uapi/linux/zte_pon.h>
+ 
+-#include "zx279133.h"
+-
+-#define ZX279133_PON_REGID_TEXT_LEN	76
+-#define ZX279133_PON_RX_RING_SIZE	64U
+-#define ZX279133_PON_TX_IDLE		0x080003ffU
+-
+-/* Top-level PON interrupt bits at pon_base + 0x0040 / 0x0044 (1 = masked) */
+-#define ZX279133_PON_IRQ_GPON		BIT(0)
+-#define ZX279133_PON_IRQ_DYING_GASP	BIT(5)
+-#define ZX279133_PON_IRQ_XGMAC		BIT(7)
+-#define ZX279133_PON_IRQ_EPON		BIT(8)
+-#define ZX279133_PON_IRQ_XEUMAC		BIT(9)
+-#define ZX279133_PON_IRQ_XEDMAC		BIT(10)
+-#define ZX279133_PON_IRQ_PON_LP		BIT(11)
+-
+-struct zx279133_pon_rx_slot {
+-	u16 len;
+-	u8 data[ZTE_PON_OMCI_MAX_PDU];
+-};
+-
+-struct zx279133_pon_flow_entry {
+-	u16 alloc_id;
+-	u16 gem_id;
+-	u16 uni_vid;
+-	u16 ani_vid;
+-	u8 pbit_mask;
+-	u8 vlan_act;
+-	u8 tcont_idx;
+-	bool multicast;
+-	bool aes_enable;
+-};
+-
+-struct zx279133_pon_file_priv {
+-	u32 seen_state_seq;
+-	bool is_master;
+-};
+-
+-struct zx279133_pon {
+-	struct zx279133_eth *eth;
+-	struct device *dev;
+-	struct net_device *ndev;
+-	struct miscdevice miscdev;
+-	bool misc_registered;
+-	struct gpio_desc *txp;
+-	struct gpio_desc *opsd;
+-	bool stopping;
+-#ifdef CONFIG_DEBUG_FS
+-	struct dentry *pon_debugfs;
+-#endif
+-	void __iomem *pon_base;
+-	void __iomem *pon_serdes_base;
+-	void __iomem *pon_serdes_pll_base;
+-	void __iomem *topcrm_base;
+-	void __iomem *pinctrl_base;
+-	bool is_zx279132;
+-	bool use_hw_i2c0;
+-
+-	struct mutex config_lock;
+-	struct workqueue_struct *wq;
+-	struct delayed_work pon_work;
+-	int irq;
+-	bool irq_requested;
+-	bool reinit_in_progress;
+-	spinlock_t irq_lock;
+-	u32 irq_enable_mask;
+-	u64 irq_cnt;
+-
+-	atomic_t master_open;
+-	u32 state_seq;
+-
+-	spinlock_t omci_rx_q_lock;
+-	struct zx279133_pon_rx_slot *rx_ring;
+-	u16 rx_head;
+-	u16 rx_tail;
+-	u16 rx_count;
+-	u32 rx_ring_drops;
+-
+-	struct zte_pon_omci_cap_entry cap_ring[ZTE_PON_OMCI_CAP_RING_SIZE];
+-	u32 cap_head;
+-	u32 cap_count;
+-	u32 cap_total;
+-
+-	u8 pon_mode;
+-	bool pon_initialized;
+-	bool disabled;
+-	bool keep_txp_gpio_mux;
+-	bool defer_tx_until_configured;
+-	bool has_gpon_serdes_a0;
+-	u32 gpon_serdes_a0;
+-	bool tx_enabled;
+-	bool tx_power_configured;
+-	bool emergency_stop;
+-	bool sf_cnt_primed;
+-	u32 last_sf_cnt;
+-	const char *init_stage;
+-	const char *serdes_sequence;
+-	int init_errno;
+-	u32 init_attempts;
+-	u32 first_pll_status;
+-	unsigned long ranging_deadline;
+-	unsigned long next_o5_wd_jiffies;
+-	u32 ranging_timeouts;
+-	u8 pon_onu_state;
+-	u16 pon_onu_id;
+-	u8 pon_sn_bytes[8];
+-	u8 pon_regid_bytes[36];
+-	u8 alt_regid_bytes[36];
+-	u32 pon_eqd;
+-	u32 pon_ploam_rx_cnt;
+-	u32 pon_ploam_tx_cnt;
+-	u8 pon_last_ploam_id;
+-	bool sn_burst_armed;
+-	u32 sn_burst_tx_cnt;
+-	u8 pon_tag[8];
+-	u8 custom_msk[16];
+-	bool has_custom_msk;
+-	u8 omci_ik[16];
+-	u8 prev_omci_ik[16];
+-	u8 pending_omci_ik[16];
+-	bool has_prev_omci_ik;
+-	u8 omci_ik_defer_pkts;
+-	u8 ploam_ik[16];
+-	u8 alt_ploam_ik[16];
+-	u8 kek[16];
+-	u8 alt_omci_ik[16];
+-	u8 alt_ploam_ik_init[16];
+-	u8 alt_kek[16];
+-	bool has_alt_msk;
+-	u8 uc_key[4][16];
+-	u8 uc_key_seq[4];
+-	bool uc_key_valid[4];
+-	u32 key_ctrl_rx_cnt;
+-	u32 key_report_tx_cnt;
+-	bool keys_derived;
+-	bool omci_mic_verified;
+-	bool service_ready;
+-	bool has_vlan_rewrite;
+-	u16 last_assigned_alloc_id;
+-	u16 ploam_alloc_ids[15];
+-	u16 omci_configured_onu_id;
+-	u32 omci_rx_cnt;
+-	u32 idm_omci_rx_cnt;
+-	u32 idm_omci_cb_cnt;
+-	u32 idm_omci_last_word1;
+-	u16 idm_omci_last_len;
+-	u8 idm_omci_last_hdr[8];
+-	u32 omci_tx_cnt;
+-	u32 last_tx_ctrl;
+-	u8 omci_active_tx_path;
+-	u32 o5_last_5949c;
+-	bool o5_5949c_primed;
+-	u32 o5_stall_recoveries;
+-	u32 deactivate_cnt;
+-	u32 disable_sn_cnt;
+-	u8 last_loid_auth_status;
+-	u16 last_omcc_onu_id;
+-	u32 last_ugem_c4;
+-	u32 last_ugem_c8;
+-	DECLARE_BITMAP(path_vlans, VLAN_N_VID);
+-	struct zx279133_pon_flow_entry flows[ZTE_PON_MAX_FLOWS];
+-	unsigned int flow_count;
+-	u32 omci_fifo_recoveries;
+-	spinlock_t path_lock;
+-	spinlock_t omci_tx_lock;
+-	spinlock_t omci_fifo_lock;
+-	u8 omci_tx_scratch[ZX279133_OMCI_TX_BUF_SIZE];
+-	u8 omci_rx_scratch[ZTE_PON_OMCI_MAX_PDU + 16];
+-	char pon_sn[20];
+-	char pon_loid[28];
+-	char pon_loid_passwd[16];
+-	char pon_regid[ZX279133_PON_REGID_TEXT_LEN];
+-	u32 pon_reg_triggers;
+-	/* EPON / 10G-EPON runtime state & diagnostic counters */
+-	u16 epon_assigned_llid;
+-	bool epon_connected;
+-	bool epon_fec_rx_en;
+-	bool epon_fec_tx_en;
+-	bool epon_churning_active;
+-	u8 epon_churning_key_idx;
+-	unsigned long epon_silence_until;
+-	unsigned long epon_last_rand_jiffies;
+-	u32 epon_eop_err_cnt;
+-	u32 epon_eop_err_total;
+-	bool epon_eop_err_wedged;
+-	u32 epon_mpcp_nack_cnt;
+-	u32 epon_mpcp_dereg_cnt;
+-	u32 epon_oam_rx_cnt;
+-	u32 epon_oam_tx_cnt;
+-	u32 epon_churning_keys_set;
+-	u32 epon_last_event;
+-	u32 epon_last_alarm;
+-	u32 epon_last_xed_sta;
+-	bool epon_usch_quiesced;
+-	u8 epon_usch_quiesced_llid;
+-	bool epon_usch_saved_pq_en;
+-	u32 epon_usch_saved_fill[8];
+-	u32 epon_usch_saved_cap[8];
+-	bool epon_irq_offline;
+-	bool epon_last_reg_ack_valid;
+-	u32 epon_last_reg_ack;
+-	u32 epon_stall_last_rx;
+-	u32 epon_stall_last_reg_req;
+-	u32 epon_stall_last_disgate;
+-	unsigned long epon_stall_since_jiffies;
+-	u8 epon_recov_stage;
+-	bool epon_recov_paused;
+-	u32 epon_l1_recov_cnt;
+-	u32 epon_l2_recov_cnt;
+-};
+-
+-static inline bool zx279133_pon_mode_is_epon(u8 mode)
+-{
+-	return mode == ZTE_PON_MODE_EPON ||
+-	       mode == ZTE_PON_MODE_10GEPON_ASYM ||
+-	       mode == ZTE_PON_MODE_10GEPON_SYM;
+-}
+-
++#include "zx279133-pon.h"
+ static struct zx279133_pon *g_zx279133_pon;
+ static DECLARE_RWSEM(g_zte_pon_rwsem);
+ static DECLARE_WAIT_QUEUE_HEAD(g_zte_pon_waitq);
+@@ -338,7 +122,7 @@
+ module_param_cb(l2br_epon_untagged, &zx279133_pon_l2br_epon_untagged_ops,
+ 		&l2br_epon_untagged, 0644);
+ MODULE_PARM_DESC(l2br_epon_untagged,
+-		 "Offload an untagged EPON bare-pon L2 bridge in hardware (D-13u, experimental, default false; auto-resyncs bridge on change)");
++		 "Offload an untagged EPON bare-pon L2 bridge in hardware (zfp-l2b-epon, experimental, default false; auto-resyncs bridge on change)");
+ 
+ static int initial_mode = -1;
+ module_param(initial_mode, int, 0444);
+@@ -354,217 +138,6 @@
+ {
+ 	return mode ? "pon_lp_legacy" : "idm_native";
+ }
+-
+-/*
+- * Vendor PON SerDes 49-word profiles recovered from SG351 np_133.ko (cputype=8):
+- * - mode 0: EPON (1.25G/1.25G)
+- * - mode 1: 10G-EPON Asymmetric (10.3125G/1.25G)
+- * - mode 4: 10G-EPON Symmetric (10.3125G/10.3125G)
+- * - mode 6: GPON (2.488G/1.244G)
+- * - mode 7: 10G XG-PON1 Asymmetric (9.953G/2.488G)
+- * - mode 8: 10G XGS-PON Symmetric (9.953G/9.953G)
+- */
+-static const u32 zx279133_pon_gpon_profile[49] = {
+-	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
+-	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
+-	0x80000300, 0x00070000, 0x0c633830, 0x00000e46,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x85a85100, 0x00000000, 0x03006b2a, 0x64002200,
+-	0x34000003, 0x00000100, 0x00000080, 0x00000000,
+-	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
+-	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
+-	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x8028c000, 0x000000ff, 0x55555500,
+-	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+-	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279133_pon_epon_profile[49] = {
+-	0xe0000004, 0x4fa840a1, 0x013e860f, 0x0210c073,
+-	0x00000048, 0x00000000, 0x00ff8000, 0x00238720,
+-	0x80000000, 0x00020000, 0x0c633830, 0x00000007,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0xc5a85100, 0x00000000, 0x01002a2a, 0x66002200,
+-	0x34000003, 0x00000100, 0x00000080, 0x00000000,
+-	0x200554a8, 0x00648091, 0x01000000, 0x00003700,
+-	0xa9404000, 0x10640002, 0x000000da, 0xf20000c8,
+-	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x80000007, 0x000000ff, 0x55555500,
+-	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+-	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279133_pon_xgpon_profile[49] = {
+-	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
+-	0x00000048, 0x00000000, 0x00ff8000, 0x00238520,
+-	0x80000200, 0x00030000, 0x0c633830, 0x00000007,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
+-	0x34000003, 0x00000100, 0x00000080, 0x00000000,
+-	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
+-	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
+-	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x802dc100, 0x000000ff, 0x55555500,
+-	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+-	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279133_pon_xgspon_profile[49] = {
+-	0xe0000004, 0x50a840a1, 0x013e860f, 0x0210c073,
+-	0x00000048, 0x00000000, 0x00ff8000, 0x00238120,
+-	0x80001000, 0x00020000, 0x0c633830, 0x00000e46,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x05a85100, 0x00000000, 0x0f002b2a, 0x60002200,
+-	0x34000003, 0x00000100, 0x00000080, 0x00000000,
+-	0x200554a8, 0x63f48091, 0x01000000, 0x10cb3f00,
+-	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
+-	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x802dc500, 0x000000ff, 0x55555555,
+-	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+-	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279133_pon_10gepon_asym_profile[49] = {
+-	0xe0000004, 0x50a840a1, 0x013e864f, 0x0418c1f3,
+-	0x0000004c, 0x00290000, 0x00ff8000, 0x00238220,
+-	0x80000100, 0x00050000, 0x0c633830, 0x00000e46,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x05a85100, 0x02000000, 0x4f002b2a, 0x60002220,
+-	0x34000003, 0x00000d00, 0x00000080, 0x00000000,
+-	0x200574a8, 0x67748093, 0x01000000, 0x40003f00,
+-	0xa9404000, 0x10108002, 0x000000da, 0xf20000c8,
+-	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000201c, 0x8028e100, 0x000000ff, 0x55555500,
+-	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+-	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279133_pon_10gepon_sym_profile[49] = {
+-	0xe0000004, 0x50a840a1, 0x013e864f, 0x0210c073,
+-	0x00000048, 0x00000000, 0x00ff8000, 0x00238120,
+-	0x80001000, 0x00020000, 0x0c633830, 0x00000e46,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x05a85100, 0x00000000, 0x4f002b2a, 0x60002200,
+-	0x34000003, 0x00000100, 0x00000080, 0x00000000,
+-	0x200554a8, 0x67748091, 0x01000000, 0x40003f00,
+-	0xa9404000, 0x10670002, 0x000000da, 0xf20000c8,
+-	0x103f103f, 0x01000200, 0x00020001, 0x10000000,
+-	0x0000001c, 0x802dc500, 0x000000ff, 0x55555500,
+-	0x55555555, 0x00555555, 0x30000818, 0x40002000,
+-	0x0000000c, 0x01000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-/*
+- * Vendor ZX279132 PON SerDes 49-word profiles recovered from G7615 CT
+- * plat_132.ko (mode_*_cfg @ 0x2a88..0x3774, paired with AN1 PLL @ 0x16010000):
+- * - EPON (1.25G/1.25G):                mode_epon_cfg @ 0x2a88
+- * - 10G-EPON Asymmetric (10.3G/1.25G): mode_10g_epon_nsyn_dpll_cfg @ 0x2c50
+- * - 10G-EPON Symmetric (10.3G/10.3G):  mode_10g_epon_syn_cfg @ 0x31b0
+- * - GPON (2.488G/1.244G):              mode_gpon_cfg @ 0x33b4
+- * - 10G XG-PON1 Asymmetric (10G/2.5G): mode_xgpon_nsyn_cfg @ 0x357c
+- * - 10G XGS-PON Symmetric (10G/10G):   mode_xgpon_syn_cfg @ 0x3774
+- */
+-static const u32 zx279132_pon_gpon_profile[49] = {
+-	0x2af8c874, 0x41d124a0, 0x0105c787, 0x18d80200,
+-	0x21965008, 0x00190002, 0x00000800, 0x00020325,
+-	0x8f000000, 0x0047000a, 0x0c633930, 0x00000007,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x03a81140, 0x00000000, 0x030068ea, 0x24092210,
+-	0x00000009, 0x00000000, 0x00000080, 0x00000000,
+-	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
+-	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
+-	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
+-	0x0000001c, 0x00000000, 0xa352943f, 0x33333333,
+-	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
+-	0x00000000, 0x00000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279132_pon_epon_profile[49] = {
+-	0x2af8c874, 0x41d124a0, 0x0105c787, 0x19000200,
+-	0x21965008, 0x00190002, 0x00000800, 0x00020125,
+-	0x8f000000, 0x0045000a, 0x0c633930, 0x00000007,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x03a81140, 0x00000000, 0x010058ea, 0x26292210,
+-	0x00000029, 0x00000000, 0x00000080, 0x00000000,
+-	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
+-	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
+-	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
+-	0x0000001c, 0x00000000, 0xa352943f, 0x33333333,
+-	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
+-	0x00000000, 0x00000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279132_pon_xgpon_profile[49] = {
+-	0x2af8c874, 0x41d124a0, 0x0105c787, 0x18d80200,
+-	0x21965008, 0x00190002, 0x00000800, 0x00020525,
+-	0x8f000300, 0x0043000a, 0x0c633930, 0x000000ab,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x05a81140, 0x00000000, 0x0f00296a, 0xa00d2210,
+-	0x0000000d, 0x00000000, 0x00000080, 0x00000000,
+-	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
+-	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
+-	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
+-	0x0000001c, 0x00000100, 0xa352943f, 0x33333333,
+-	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
+-	0x00000000, 0x00000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279132_pon_xgspon_profile[49] = {
+-	0x2af8c874, 0x41d124a0, 0x0105c787, 0x18d80200,
+-	0x21965008, 0x00190002, 0x00000800, 0x00020125,
+-	0x8f000300, 0x0042000a, 0x0c633930, 0x000000ab,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x04681140, 0x00000000, 0x0f00281a, 0xa00d2210,
+-	0x0000000d, 0x00000000, 0x00000080, 0x00000000,
+-	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
+-	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
+-	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
+-	0x0000005c, 0x00000500, 0xa352943f, 0x33333333,
+-	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
+-	0x00000000, 0x00000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279132_pon_10gepon_asym_profile[49] = {
+-	0x2af8c874, 0x41d124a0, 0x0145c787, 0x04000300,
+-	0x21965008, 0x00190002, 0x00000800, 0x00020425,
+-	0x8f000000, 0x0045000a, 0x0c633930, 0x00000aa8,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x04681140, 0x00000000, 0x8f04281a, 0xa00d2230,
+-	0x0000000d, 0x00000400, 0x00000080, 0x00000000,
+-	0x200554a8, 0x00002013, 0x01000000, 0x00003a00,
+-	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
+-	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
+-	0x0000005c, 0x00000100, 0xa352943f, 0x33333333,
+-	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
+-	0x00000000, 0x00000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+-
+-static const u32 zx279132_pon_10gepon_sym_profile[49] = {
+-	0x2af8c874, 0x41d124a0, 0x0145c787, 0x19000200,
+-	0x21965008, 0x00190002, 0x00000800, 0x00020125,
+-	0x8f000504, 0x0042000a, 0x0c633930, 0x00000aa8,
+-	0x00000020, 0x00002000, 0x00000000, 0x00ff0000,
+-	0x04681140, 0x00000000, 0x8f00281a, 0xa00d2210,
+-	0x0000000d, 0x00000000, 0x00000080, 0x00000000,
+-	0x200514a8, 0x00000091, 0x01000000, 0x00003a00,
+-	0x005fff0f, 0x00000002, 0x000000da, 0x00000048,
+-	0x00000000, 0x00000400, 0xffff0000, 0x10000000,
+-	0x0000005c, 0x00000500, 0xa352943f, 0x33333333,
+-	0x33333333, 0x03003333, 0x00000818, 0x0000000d,
+-	0x00000000, 0x00000000, 0x00000080, 0x00010000,
+-	0x00000000,
+-};
+ 
+ static const u8 zx279133_aes_sbox[256] = {
+ 	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
+@@ -1214,41 +787,6 @@
+ 		udelay(20);
+ }
+ 
+-static void zx279133_pon_serdes_isolate(struct zx279133_pon *pon)
+-{
+-	u32 val;
+-
+-	if (!pon || pon->is_zx279132 || !pon->pon_serdes_base ||
+-	    !pon->topcrm_base)
+-		return;
+-	if (!(readl(pon->topcrm_base + 0x44) & BIT(0)) ||
+-	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
+-		return;
+-
+-	val = readl(pon->pon_serdes_base + 0x90);
+-	writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
+-	val = readl(pon->pon_serdes_base + 0x40);
+-	writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-	val = readl(pon->pon_serdes_base + 0x54);
+-	writel(val & ~BIT(0), pon->pon_serdes_base + 0x54);
+-	(void)readl(pon->pon_serdes_base + 0x54);
+-}
+-
+-static void zx279133_pon_serdes_unlock(struct zx279133_pon *pon)
+-{
+-	if (!pon || !pon->pon_serdes_base || !pon->topcrm_base)
+-		return;
+-	if (!(readl(pon->topcrm_base + 0x44) & BIT(0)) ||
+-	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
+-		return;
+-
+-	writel(readl(pon->pon_serdes_base + 0x90) & ~GENMASK(14, 13),
+-	       pon->pon_serdes_base + 0x90);
+-	writel(readl(pon->pon_serdes_base + 0x40) & ~BIT(15),
+-	       pon->pon_serdes_base + 0x40);
+-	(void)readl(pon->pon_serdes_base + 0x40);
+-}
+-
+ static void zx279133_pon_update_sn_mic(struct zx279133_pon *pon)
+ {
+ 	u8 msg[40];
+@@ -1425,7 +963,7 @@
+ 
+ 	pon->key_ctrl_rx_cnt++;
+ 	dev_info_ratelimited(pon->dev,
+-			     "SG351 PON: PLOAM Key_Control flag=%u key_idx=%u seq=%u\n",
++			     "ZTE PON: PLOAM Key_Control flag=%u key_idx=%u seq=%u\n",
+ 			     ctrl_flag, key_idx, seq_no);
+ 	if (key_idx == 0)
+ 		key_idx = 1;
+@@ -1867,7 +1405,7 @@
+ 			pon->sn_burst_tx_cnt++;
+ 			pon->pon_ploam_tx_cnt++;
+ 			dev_info_ratelimited(pon->dev,
+-				"SG351 PON: Serial_Number_ONU burst transmitted (cnt=%u, irq=%#x)\n",
++				"ZTE PON: Serial_Number_ONU burst transmitted (cnt=%u, irq=%#x)\n",
+ 				pon->sn_burst_tx_cnt, irq_stat);
+ 		} else if (irq_stat & BIT(4)) {
+ 			pon->pon_ploam_tx_cnt++;
+@@ -1984,7 +1522,7 @@
+ 				zx279133_pon_set_state(pon, 4, new_id);
+ 				pon->ranging_deadline = jiffies + msecs_to_jiffies(10000);
+ 				dev_info(pon->dev,
+-					 "SG351 PON: Assigned ONU-ID %u, state -> O4\n",
++					 "ZTE PON: Assigned ONU-ID %u, state -> O4\n",
+ 					 new_id);
+ 			}
+ 			break;
+@@ -2003,7 +1541,7 @@
+ 					zx279133_pon_set_state(pon, 5,
+ 							       pon->pon_onu_id);
+ 					dev_info(pon->dev,
+-						 "SG351 PON: Ranging EqD=%u complete, state -> O5\n",
++						 "ZTE PON: Ranging EqD=%u complete, state -> O5\n",
+ 						 eqd);
+ 				}
+ 			}
+@@ -2043,11 +1581,11 @@
+ 									 alloc_id, true);
+ 						pon->last_assigned_alloc_id = alloc_id;
+ 						dev_info_ratelimited(pon->dev,
+-							"SG351 PON: PLOAM Assign_Alloc-ID alloc=%u slot=%u flag=%#x\n",
++							"ZTE PON: PLOAM Assign_Alloc-ID alloc=%u slot=%u flag=%#x\n",
+ 							alloc_id, slot, alloc_flag);
+ 					} else {
+ 						dev_warn_ratelimited(pon->dev,
+-							"SG351 PON: PLOAM Assign_Alloc-ID %u exceeds %u UOPC T-CONT slots\n",
++							"ZTE PON: PLOAM Assign_Alloc-ID %u exceeds %u UOPC T-CONT slots\n",
+ 							alloc_id, max_slots);
+ 					}
+ 				} else if (alloc_flag == 0xff) {
+@@ -2059,7 +1597,7 @@
+ 					if (pon->last_assigned_alloc_id == alloc_id)
+ 						pon->last_assigned_alloc_id = 0;
+ 					dev_info_ratelimited(pon->dev,
+-						"SG351 PON: PLOAM Deassign_Alloc-ID alloc=%u slot=%u\n",
++						"ZTE PON: PLOAM Deassign_Alloc-ID alloc=%u slot=%u\n",
+ 						alloc_id, match_slot);
+ 				} else {
+ 					break;
+@@ -2078,7 +1616,7 @@
+ 			if (msg_onu_id == pon->pon_onu_id || msg_onu_id == 0x3ff) {
+ 				pon->deactivate_cnt++;
+ 				dev_warn_ratelimited(pon->dev,
+-					"SG351 PON: OLT Deactivate_ONU-ID (onu_id=%u, cnt=%u, omci_rx=%u, omci_tx=%u, loid_auth=0x%02x)\n",
++					"ZTE PON: OLT Deactivate_ONU-ID (onu_id=%u, cnt=%u, omci_rx=%u, omci_tx=%u, loid_auth=0x%02x)\n",
+ 					msg_onu_id, pon->deactivate_cnt,
+ 					pon->omci_rx_cnt, pon->omci_tx_cnt,
+ 					READ_ONCE(pon->last_loid_auth_status));
+@@ -2099,7 +1637,7 @@
+ 				pon->disable_sn_cnt++;
+ 				pon->emergency_stop = true;
+ 				dev_warn_ratelimited(pon->dev,
+-					"SG351 PON: OLT Disable_Serial_Number emergency stop (ctrl=0x%02x, cnt=%u)\n",
++					"ZTE PON: OLT Disable_Serial_Number emergency stop (ctrl=0x%02x, cnt=%u)\n",
+ 					msg[4], pon->disable_sn_cnt);
+ 				zx279133_pon_reset_activation(pon);
+ 			} else if (pon->emergency_stop &&
+@@ -2107,7 +1645,7 @@
+ 				    (msg[4] == 0x00 && !memcmp(&msg[5], pon->pon_sn_bytes, 8)))) {
+ 				pon->emergency_stop = false;
+ 				dev_info_ratelimited(pon->dev,
+-					"SG351 PON: OLT re-enabled Serial_Number (ctrl=0x%02x)\n",
++					"ZTE PON: OLT re-enabled Serial_Number (ctrl=0x%02x)\n",
+ 					msg[4]);
+ 				zx279133_pon_reset_activation(pon);
+ 			}
+@@ -2268,143 +1806,6 @@
+ 	zx279133_pon_update_reg_mic(pon, 0);
+ 
+ 	pon->pon_reg_triggers++;
+-}
+-
+-static void zx279132_pon_serdes_hw_init(struct zx279133_pon *pon, u8 mode,
+-					bool force)
+-{
+-	const u32 *profile;
+-	bool epon_pll = false;
+-	u32 cfg0, cfg1, val;
+-	unsigned int i;
+-	int ret;
+-
+-	switch (mode) {
+-	case ZTE_PON_MODE_EPON:
+-		profile = zx279132_pon_epon_profile;
+-		epon_pll = true;
+-		break;
+-	case ZTE_PON_MODE_10GEPON_ASYM:
+-		profile = zx279132_pon_10gepon_asym_profile;
+-		epon_pll = true;
+-		break;
+-	case ZTE_PON_MODE_10GEPON_SYM:
+-		profile = zx279132_pon_10gepon_sym_profile;
+-		epon_pll = true;
+-		break;
+-	case ZTE_PON_MODE_GPON:
+-		profile = zx279132_pon_gpon_profile;
+-		break;
+-	case ZTE_PON_MODE_XGSPON:
+-		profile = zx279132_pon_xgspon_profile;
+-		break;
+-	case ZTE_PON_MODE_XGPON:
+-	default:
+-		profile = zx279132_pon_xgpon_profile;
+-		break;
+-	}
+-
+-	cfg0 = epon_pll ? 0x00202855U : 0x20202054U;
+-	cfg1 = epon_pll ? 0x0a000000U : 0x0a2673e3U;
+-
+-	if (!force &&
+-	    (readl(pon->pon_serdes_pll_base + 0x20) & BIT(0)) &&
+-	    (readl(pon->pon_serdes_base + 0xd0) & BIT(0)) &&
+-	    readl(pon->topcrm_base + 0xc0) == cfg0 &&
+-	    readl(pon->pon_serdes_base + 0x1c) == profile[0x1c / 4] &&
+-	    readl(pon->pon_serdes_base + 0x48) == profile[0x48 / 4] &&
+-	    readl(pon->pon_serdes_base + 0x94) == profile[0x94 / 4]) {
+-		pon->serdes_sequence = "zx279132-retained";
+-		pon->first_pll_status = readl(pon->pon_serdes_base + 0xd0);
+-		return;
+-	}
+-
+-	/*
+-	 * OEM plat_132.ko sequence (adapted for post-NPU probe ordering):
+-	 *  1) pon_pll_cfg @ 0x4810..0x48cc (topcrm +0x10/+0xc0/+0xc4/+0x0c)
+-	 *  2) Pulse ONLY local PON SerDes resets (+0x70 BIT(0)|BIT(1)); NEVER
+-	 *     pulse global +0x60 BIT(9), which resets live NPPT/PPS/IDM state!
+-	 *  3) an1_pll_{epon,gpon}_cfg @ 0x3a88/0x3b5c (0x16010000..0x16010020)
+-	 *  4) pon_serdes_init @ 0x462c..0x480c (0x16000000..0x160000d0)
+-	 */
+-	val = readl(pon->topcrm_base + 0x10);
+-	writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
+-	writel(cfg0, pon->topcrm_base + 0xc0);
+-	writel(cfg1, pon->topcrm_base + 0xc4);
+-	writel(cfg1 | BIT(28), pon->topcrm_base + 0xc4);
+-
+-	val = readl(pon->topcrm_base + 0x0c);
+-	writel(val | BIT(9), pon->topcrm_base + 0x0c);
+-	val = readl(pon->topcrm_base + 0x0c);
+-	writel(val & ~BIT(8), pon->topcrm_base + 0x0c);
+-
+-	val = readl(pon->topcrm_base + 0x70);
+-	writel(val & ~BIT(0), pon->topcrm_base + 0x70);
+-	val = readl(pon->topcrm_base + 0x70);
+-	writel(val & ~BIT(1), pon->topcrm_base + 0x70);
+-	usleep_range(10000, 11000);
+-	val = readl(pon->topcrm_base + 0x70);
+-	writel(val | BIT(0), pon->topcrm_base + 0x70);
+-	val = readl(pon->topcrm_base + 0x70);
+-	writel(val | BIT(1), pon->topcrm_base + 0x70);
+-	udelay(50);
+-
+-	/* Keep PON IRQs masked and pon_route=1 latched */
+-	writel(0xffffffffU, pon->pon_base + 0x44);
+-	writel(1U, pon->pon_base + 0x80);
+-
+-	writel(0x2af8c074U, pon->pon_serdes_pll_base + 0x00);
+-	writel(0x447424a0U, pon->pon_serdes_pll_base + 0x04);
+-	writel(epon_pll ? 0x01050707U : 0x01050700U,
+-	       pon->pon_serdes_pll_base + 0x08);
+-	writel(0x00000107U, pon->pon_serdes_pll_base + 0x0c);
+-	writel(0x00003100U, pon->pon_serdes_pll_base + 0x10);
+-	writel(0x4000003aU, pon->pon_serdes_pll_base + 0x14);
+-	writel(0x00000002U, pon->pon_serdes_pll_base + 0x18);
+-	writel(epon_pll ? 0x00130200U : 0x00130000U,
+-	       pon->pon_serdes_pll_base + 0x1c);
+-	writel(0x00003101U, pon->pon_serdes_pll_base + 0x10);
+-
+-	if (readl_poll_timeout(pon->pon_serdes_pll_base + 0x20, val,
+-			       val & BIT(0), 200, 20000))
+-		dev_warn(pon->dev,
+-			 "ZX279132 PON AN1 PLL lock pending (0x16010020=%#x)\n",
+-			 val);
+-
+-	for (i = 0; i < 49; i++)
+-		writel(profile[i], pon->pon_serdes_base + i * 4);
+-
+-	val = readl(pon->pon_serdes_base + 0x90);
+-	writel((val & ~GENMASK(14, 13)) | BIT(14),
+-	       pon->pon_serdes_base + 0x90);
+-	val = readl(pon->pon_serdes_base + 0x40);
+-	writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-	val = readl(pon->pon_serdes_base + 0x7c);
+-	writel(val | BIT(30), pon->pon_serdes_base + 0x7c);
+-	val = readl(pon->pon_serdes_base + 0x7c);
+-	writel((val & 0xc0ffffffU) | 0x15000000U, pon->pon_serdes_base + 0x7c);
+-	val = readl(pon->pon_serdes_base + 0x80);
+-	writel(val | BIT(12), pon->pon_serdes_base + 0x80);
+-	val = readl(pon->pon_serdes_base + 0x80);
+-	writel((val & 0xfffff000U) | 0x00000ff0U, pon->pon_serdes_base + 0x80);
+-	val = readl(pon->pon_serdes_base + 0x80);
+-	writel(val | BIT(28), pon->pon_serdes_base + 0x80);
+-	val = readl(pon->pon_serdes_base + 0x80);
+-	writel((val & 0xf000ffffU) | 0x0ff00000U, pon->pon_serdes_base + 0x80);
+-	writel(0x00808020U, pon->pon_serdes_base + 0xb4);
+-	writel(0x20200000U, pon->pon_serdes_base + 0xb0);
+-	val = readl(pon->pon_serdes_base + 0x54);
+-	writel(val | BIT(0), pon->pon_serdes_base + 0x54);
+-
+-	pon->serdes_sequence = "zx279132-an1";
+-	ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
+-				 val & BIT(0), 1000, 80000);
+-	pon->first_pll_status = val;
+-	if (ret)
+-		dev_warn(pon->dev,
+-			 "ZX279132 PON SerDes PLL lock pending (an1=%#x, pll=%#x, rx=%#x), continuing XGMAC init\n",
+-			 readl(pon->pon_serdes_pll_base + 0x20), val,
+-			 readl(pon->pon_serdes_base + 0xe4));
+ }
+ 
+ static void zx279133_pon_epon_write_mac(struct zx279133_pon *pon, u8 llid_idx,
+@@ -3147,21 +2548,6 @@
+ 	}
+ }
+ 
+-static void zx279133_pon_write_serdes_profile(struct zx279133_pon *pon,
+-					      const u32 *profile,
+-					      bool override_a0)
+-{
+-	unsigned int i;
+-
+-	for (i = 0; i < 49; i++) {
+-		u32 reg_val = profile[i];
+-
+-		if (override_a0 && i == 40)
+-			reg_val = pon->gpon_serdes_a0;
+-		writel(reg_val, pon->pon_serdes_base + i * 4);
+-	}
+-}
+-
+ static void zx279133_pon_clear_pending_irqs(struct zx279133_pon *pon, u8 mode)
+ {
+ 	if (!pon || !pon->pon_base)
+@@ -3192,6 +2578,7 @@
+ 
+ static int zx279133_pon_hw_init(struct zx279133_pon *pon, u8 mode, bool force)
+ {
++	const struct zx279133_pon_serdes_desc *desc;
+ 	const u32 *profile;
+ 	u32 cfg0, cfg1, val, mac_mode, saved_mux, saved_cfg0;
+ 	u8 prev_mode = pon->pon_mode;
+@@ -3199,50 +2586,14 @@
+ 	bool runtime_reinit = was_init || pon->init_attempts > 0;
+ 	bool from_epon = zx279133_pon_mode_is_epon(prev_mode);
+ 	bool keep_profile;
+-	bool factory_gpon = pon->has_gpon_serdes_a0 && mode == ZTE_PON_MODE_GPON;
+-	unsigned int attempt, i;
++	unsigned int i;
+ 	int ret = 0;
+ 
+-	switch (mode) {
+-	case ZTE_PON_MODE_EPON:
+-		profile = zx279133_pon_epon_profile;
+-		cfg0 = 0x20101054;
+-		cfg1 = 0x04000000;
+-		mac_mode = 1;
+-		break;
+-	case ZTE_PON_MODE_10GEPON_ASYM:
+-		profile = zx279133_pon_10gepon_asym_profile;
+-		cfg0 = 0x20101054;
+-		cfg1 = 0x04000000;
+-		mac_mode = 4;
+-		break;
+-	case ZTE_PON_MODE_10GEPON_SYM:
+-		profile = zx279133_pon_10gepon_sym_profile;
+-		cfg0 = 0x20101054;
+-		cfg1 = 0x04000000;
+-		mac_mode = 6;
+-		break;
+-	case ZTE_PON_MODE_GPON:
+-		profile = zx279133_pon_gpon_profile;
+-		cfg0 = 0x00202054;
+-		cfg1 = 0x042673e2;
+-		mac_mode = 0;
+-		break;
+-	case ZTE_PON_MODE_XGSPON:
+-		profile = zx279133_pon_xgspon_profile;
+-		cfg0 = 0x00202054;
+-		cfg1 = 0x042673e2;
+-		mac_mode = 7;
+-		break;
+-	case ZTE_PON_MODE_XGPON:
+-	default:
+-		mode = ZTE_PON_MODE_XGPON;
+-		profile = zx279133_pon_xgpon_profile;
+-		cfg0 = 0x00202054;
+-		cfg1 = 0x042673e2;
+-		mac_mode = 3;
+-		break;
+-	}
++	desc = zx279133_pon_serdes_lookup(pon->is_zx279132, &mode);
++	profile = desc->profile;
++	cfg0 = desc->pll_cfg0;
++	cfg1 = desc->pll_cfg1;
++	mac_mode = desc->mac_mode;
+ 
+ 	pon->init_attempts++;
+ 	pon->init_stage = "pll";
+@@ -3318,14 +2669,7 @@
+ 		readl(pon->pon_serdes_base + 0x24) == profile[0x24 / 4] &&
+ 		readl(pon->pon_serdes_base + 0x94) == profile[0x94 / 4] &&
+ 		readl(pon->pon_serdes_base + 0xa0) == profile[0xa0 / 4];
+-	/*
+-	 * Isolate live PON SerDes RX/CDR and select the target PON_TOP MAC
+-	 * mode (pon_base+0x18) BEFORE pulsing topcrm PON PLL/SerDes resets,
+-	 * matching OEM np.ko zteChangePonMode(). Without squelching the active
+-	 * SerDes lane and switching +0x18 first, a live 1577 nm 10G-EPON
+-	 * optical signal (or an rmmod/insmod reload) still clocks the old MAC
+-	 * across the PLL reset boundary and hard-hangs the ZX279133 SoC.
+-	 */
++
+ 	if (runtime_reinit) {
+ 		zx279133_pon_serdes_isolate(pon);
+ 		val = readl(pon->pon_base + 0x18);
+@@ -3346,189 +2690,8 @@
+ 	}
+ 
+ 	WRITE_ONCE(pon->pon_mode, mode);
+-
+-	if (pon->is_zx279132) {
+-		zx279132_pon_serdes_hw_init(pon, mode, force);
+-	} else if (zx279133_pon_mode_is_epon(mode)) {
+-		/*
+-		 * OEM f7005mv3/plat_132.ko (cputype==1): ZX279133 PON PLL
+-		 * BIT(28) is active-high reset/power-down; must assert BIT(28)
+-		 * BEFORE writing cfg0 (without BIT(30)) and cfg1 (BIT(28)=0),
+-		 * force topcrm+0x0c BIT(9)/~BIT(8), and pulse +0x70 10ms/10ms.
+-		 */
+-		val = readl(pon->topcrm_base + 0x10);
+-		writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
+-		(void)readl(pon->topcrm_base + 0x10);
+-
+-		val = readl(pon->topcrm_base + 0xc4);
+-		writel(val | BIT(28), pon->topcrm_base + 0xc4);
+-		(void)readl(pon->topcrm_base + 0xc4);
+-		udelay(20);
+-		writel(cfg0, pon->topcrm_base + 0xc0);
+-		writel(cfg1, pon->topcrm_base + 0xc4);
+-		(void)readl(pon->topcrm_base + 0xc4);
+-		udelay(50);
+-
+-		val = readl(pon->topcrm_base + 0x0c);
+-		writel((val | BIT(9)) & ~BIT(8), pon->topcrm_base + 0x0c);
+-		(void)readl(pon->topcrm_base + 0x0c);
+-		udelay(20);
+-
+-		val = readl(pon->topcrm_base + 0x70);
+-		writel(val & ~BIT(0), pon->topcrm_base + 0x70);
+-		val = readl(pon->topcrm_base + 0x70);
+-		writel(val & ~BIT(1), pon->topcrm_base + 0x70);
+-		(void)readl(pon->topcrm_base + 0x70);
+-		usleep_range(10000, 11000);
+-		val = readl(pon->topcrm_base + 0x70);
+-		writel(val | BIT(0), pon->topcrm_base + 0x70);
+-		val = readl(pon->topcrm_base + 0x70);
+-		writel(val | BIT(1), pon->topcrm_base + 0x70);
+-		(void)readl(pon->topcrm_base + 0x70);
+-		usleep_range(10000, 11000);
+-
+-		for (i = 0; i < 49; i++)
+-			writel(profile[i], pon->pon_serdes_base + i * 4);
+-
+-		val = readl(pon->pon_serdes_base + 0x90);
+-		writel((val & ~GENMASK(14, 13)) | BIT(14),
+-		       pon->pon_serdes_base + 0x90);
+-		val = readl(pon->pon_serdes_base + 0x40);
+-		writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-		val = readl(pon->pon_serdes_base + 0x54);
+-		writel(val | BIT(0), pon->pon_serdes_base + 0x54);
+-
+-		ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
+-					 val & BIT(0), 2000, 500000);
+-		pon->first_pll_status = val;
+-		pon->serdes_sequence = ret ? "oem-epon-pending" : "oem-epon";
+-		if (ret) {
+-			dev_warn(pon->dev,
+-				 "EPON SerDes PLL lock pending (%s, pll=%#x, rx=%#x), continuing EPON MAC init\n",
+-				 pon->serdes_sequence, val,
+-				 readl(pon->pon_serdes_base + 0xe4));
+-			ret = 0;
+-		}
+-	} else {
+-		unsigned int max_attempts = 2U;
+-
+-		pon->serdes_sequence = keep_profile ? "retained" : "primary";
+-		for (attempt = 0; !keep_profile && attempt < max_attempts;
+-		     attempt++) {
+-			bool legacy = (attempt == 1);
+-
+-			val = readl(pon->topcrm_base + 0x10);
+-			writel((val & ~GENMASK(5, 4)) | BIT(5), pon->topcrm_base + 0x10);
+-			(void)readl(pon->topcrm_base + 0x10);
+-
+-			if (legacy) {
+-				pon->serdes_sequence = "uboot-preserve";
+-				writel(BIT(30) | cfg0, pon->topcrm_base + 0xc0);
+-				writel(cfg1, pon->topcrm_base + 0xc4);
+-				(void)readl(pon->topcrm_base + 0xc4);
+-				udelay(50);
+-
+-				val = readl(pon->topcrm_base + 0x0c);
+-				writel((val & ~GENMASK(9, 8)) | (saved_mux & GENMASK(9, 8)),
+-				       pon->topcrm_base + 0x0c);
+-				(void)readl(pon->topcrm_base + 0x0c);
+-				udelay(20);
+-				val = readl(pon->topcrm_base + 0x70);
+-				writel(val & ~GENMASK(1, 0), pon->topcrm_base + 0x70);
+-				(void)readl(pon->topcrm_base + 0x70);
+-				usleep_range(4300, 4800);
+-				val = readl(pon->topcrm_base + 0x70);
+-				writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
+-				(void)readl(pon->topcrm_base + 0x70);
+-				usleep_range(4300, 4800);
+-			} else {
+-				pon->serdes_sequence = factory_gpon ?
+-					"dt-gpon-a0" :
+-					(mode == ZTE_PON_MODE_GPON ? "oem-gpon" :
+-					 (mode == ZTE_PON_MODE_XGSPON ?
+-					  "oem-xgspon" : "oem-xgpon"));
+-				val = readl(pon->topcrm_base + 0xc4);
+-				writel(val | BIT(28), pon->topcrm_base + 0xc4);
+-				(void)readl(pon->topcrm_base + 0xc4);
+-				udelay(20);
+-				writel(cfg0, pon->topcrm_base + 0xc0);
+-				writel(cfg1, pon->topcrm_base + 0xc4);
+-				(void)readl(pon->topcrm_base + 0xc4);
+-				udelay(50);
+-
+-				val = readl(pon->topcrm_base + 0x0c);
+-				writel(val | BIT(9), pon->topcrm_base + 0x0c);
+-				val = readl(pon->topcrm_base + 0x0c);
+-				writel(val & ~BIT(8), pon->topcrm_base + 0x0c);
+-				(void)readl(pon->topcrm_base + 0x0c);
+-				udelay(20);
+-
+-				val = readl(pon->topcrm_base + 0x70);
+-				writel(val & ~BIT(0), pon->topcrm_base + 0x70);
+-				val = readl(pon->topcrm_base + 0x70);
+-				writel(val & ~BIT(1), pon->topcrm_base + 0x70);
+-				(void)readl(pon->topcrm_base + 0x70);
+-				usleep_range(10000, 11000);
+-				val = readl(pon->topcrm_base + 0x70);
+-				writel(val | BIT(0), pon->topcrm_base + 0x70);
+-				val = readl(pon->topcrm_base + 0x70);
+-				writel(val | BIT(1), pon->topcrm_base + 0x70);
+-				(void)readl(pon->topcrm_base + 0x70);
+-				usleep_range(10000, 11000);
+-			}
+-
+-			zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
+-
+-			val = readl(pon->pon_serdes_base + 0x90);
+-			writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
+-			val = readl(pon->pon_serdes_base + 0x40);
+-			writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-			val = readl(pon->pon_serdes_base + 0x54);
+-			writel(val | BIT(0), pon->pon_serdes_base + 0x54);
+-
+-			ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
+-						 val & BIT(0), 1000,
+-						 factory_gpon ? 2000000 :
+-						 (mode == ZTE_PON_MODE_GPON ?
+-						  500000 : 250000));
+-			if (!attempt)
+-				pon->first_pll_status = val;
+-			if (!ret)
+-				break;
+-		}
+-		if (ret) {
+-			writel(BIT(30) | cfg0, pon->topcrm_base + 0xc0);
+-			writel(cfg1, pon->topcrm_base + 0xc4);
+-			(void)readl(pon->topcrm_base + 0xc4);
+-			udelay(50);
+-			val = readl(pon->topcrm_base + 0x0c);
+-			writel((val & ~GENMASK(9, 8)) | (saved_mux & GENMASK(9, 8)),
+-			       pon->topcrm_base + 0x0c);
+-			val = readl(pon->topcrm_base + 0x70);
+-			writel(val | GENMASK(1, 0), pon->topcrm_base + 0x70);
+-			(void)readl(pon->topcrm_base + 0x70);
+-			usleep_range(4300, 4800);
+-			zx279133_pon_write_serdes_profile(pon, profile, factory_gpon);
+-			val = readl(pon->pon_serdes_base + 0x90);
+-			writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
+-			val = readl(pon->pon_serdes_base + 0x40);
+-			writel(val | BIT(15), pon->pon_serdes_base + 0x40);
+-			val = readl(pon->pon_serdes_base + 0x54);
+-			writel(val | BIT(0), pon->pon_serdes_base + 0x54);
+-			ret = readl_poll_timeout(pon->pon_serdes_base + 0xd0, val,
+-						 val & BIT(0), 2000, 250000);
+-			pon->serdes_sequence = ret ? "uboot-fallback-pending" :
+-						     "uboot-fallback";
+-			if (ret) {
+-				dev_warn(pon->dev,
+-					 "PON SerDes PLL lock bit pending (%s, pll=%#x, rx=%#x), continuing XGMAC init\n",
+-					 pon->serdes_sequence, val,
+-					 readl(pon->pon_serdes_base + 0xe4));
+-				ret = 0;
+-			}
+-		}
+-	}
+-
++	ret = zx279133_pon_serdes_apply(pon, desc, keep_profile, force,
++					saved_mux);
+ 	if (mode == ZTE_PON_MODE_XGPON || mode == ZTE_PON_MODE_XGSPON) {
+ 		u16 sn_alloc = (mode == ZTE_PON_MODE_XGSPON) ? 0x3fe : 0x3ff;
+ 
+@@ -3708,7 +2871,7 @@
+ 			zx279133_pon_epon_set_connect(pon, true);
+ 	}
+ 	dev_info(pon->dev,
+-		 "SG351 PON initialized (mode=%u, mac_mode=%u, irq=%d, seq=%s, pll_stat=%#x, rx_stat=%#x)\n",
++		 "ZTE PON initialized (mode=%u, mac_mode=%u, irq=%d, seq=%s, pll_stat=%#x, rx_stat=%#x)\n",
+ 		 mode, mac_mode, pon->irq, pon->serdes_sequence,
+ 		 readl(pon->pon_serdes_base + 0xd0),
+ 		 readl(pon->pon_serdes_base + 0xe4));
+@@ -4139,7 +3302,7 @@
+ 	}
+ 
+ 	dev_info(pon->dev,
+-		 "SG351 PON: OMCI RX/TX ready (rx=%s, onu_id=%u, 0x280000=%#x, 0x280054=%#x, 0x280058=%#x)\n",
++		 "ZTE PON: OMCI RX/TX ready (rx=%s, onu_id=%u, 0x280000=%#x, 0x280054=%#x, 0x280058=%#x)\n",
+ 		 zx279133_pon_rx_mode_name(use_lp_rx ? 1U : 0U),
+ 		 pon->pon_onu_id, readl(base + 0x00),
+ 		 readl(base + 0x54), readl(base + 0x58));
+@@ -4281,7 +3444,7 @@
+ 					}
+ 					matched = true;
+ 					dev_info(pon->dev,
+-						 "SG351 PON: auto-locked alternate RegID/LOID MSK on first O5 OMCI frame\n");
++						 "ZTE PON: auto-locked alternate RegID/LOID MSK on first O5 OMCI frame\n");
+ 				}
+ 			}
+ 
+@@ -4290,14 +3453,14 @@
+ 				if (!READ_ONCE(pon->omci_mic_verified)) {
+ 					WRITE_ONCE(pon->omci_mic_verified, true);
+ 					dev_info(pon->dev,
+-						 "SG351 PON: Downstream OMCI-MIC verified OK (path=%s, TID=%#x, len=%zu)\n",
++						 "ZTE PON: Downstream OMCI-MIC verified OK (path=%s, TID=%#x, len=%zu)\n",
+ 						 from_idm ? "idm" : "pon_lp",
+ 						 get_unaligned_be16(&frame[0]),
+ 						 wire_len);
+ 				}
+ 			} else {
+ 				dev_warn_ratelimited(pon->dev,
+-					"SG351 PON: Downstream OMCI-MIC mismatch (path=%s, TID=%#x rx=%08x calc=%08x)\n",
++					"ZTE PON: Downstream OMCI-MIC mismatch (path=%s, TID=%#x rx=%08x calc=%08x)\n",
+ 					from_idm ? "idm" : "pon_lp",
+ 					get_unaligned_be16(&frame[0]),
+ 					get_unaligned_be32(&frame[pdu_len]),
+@@ -4441,7 +3604,7 @@
+ 				zx279133_pon_sync_drain_rx_fifo_locked(pon);
+ 				spin_unlock_bh(&pon->omci_fifo_lock);
+ 				dev_warn_ratelimited(pon->dev,
+-					"SG351 PON: OMCI RX missing SOP on chunk 0 (pkt_cnt=%u, st=%#x), resynced\n",
++					"ZTE PON: OMCI RX missing SOP on chunk 0 (pkt_cnt=%u, st=%#x), resynced\n",
+ 					pkt_cnt, status);
+ 				goto out_wake;
+ 			}
+@@ -4472,7 +3635,7 @@
+ 			zx279133_pon_sync_drain_rx_fifo_locked(pon);
+ 			spin_unlock_bh(&pon->omci_fifo_lock);
+ 			dev_warn_ratelimited(pon->dev,
+-				"SG351 PON: OMCI RX missing EOP after 128 chunks, resynced\n");
++				"ZTE PON: OMCI RX missing EOP after 128 chunks, resynced\n");
+ 			goto out_wake;
+ 		}
+ 
+@@ -4490,7 +3653,7 @@
+ 			zx279133_pon_sync_drain_rx_fifo_locked(pon);
+ 			spin_unlock_bh(&pon->omci_fifo_lock);
+ 			dev_warn_ratelimited(pon->dev,
+-				"SG351 PON: OMCI RX desc/chunk mismatch (desc=%#x, pos=%zu), resynced\n",
++				"ZTE PON: OMCI RX desc/chunk mismatch (desc=%#x, pos=%zu), resynced\n",
+ 				desc, pos);
+ 			goto out_wake;
+ 		}
+@@ -4652,7 +3815,7 @@
+ 			if (!ret && ugem_after != ugem_before) {
+ 				WRITE_ONCE(pon->omci_active_tx_path, 1);
+ 				dev_info(pon->dev,
+-					 "SG351 PON: latched native mcode_intel IDM OMCI TX path\n");
++					 "ZTE PON: latched native mcode_intel IDM OMCI TX path\n");
+ 			} else {
+ 				u32 lp_before = ugem_after, lp_after = ugem_after;
+ 
+@@ -4669,14 +3832,14 @@
+ 				if (lp_after != lp_before) {
+ 					WRITE_ONCE(pon->omci_active_tx_path, 2);
+ 					dev_info(pon->dev,
+-						 "SG351 PON: latched PON_LP OEM OMCI TX fallback\n");
++						 "ZTE PON: latched PON_LP OEM OMCI TX fallback\n");
+ 				} else {
+ 					ret = zx279133_pon_lp_send_omci(
+ 						pon, pon->omci_tx_scratch,
+ 						wire_len, 2);
+ 					WRITE_ONCE(pon->omci_active_tx_path, 2);
+ 					dev_info(pon->dev,
+-						 "SG351 PON: latched PON_LP flag OMCI TX fallback\n");
++						 "ZTE PON: latched PON_LP flag OMCI TX fallback\n");
+ 				}
+ 			}
+ 		}
+@@ -5517,7 +4680,7 @@
+ 	}
+ 
+ 	dev_info(pon->dev,
+-		 "SG351 PON: Applied %u flow(s), primary GEM=%#x (mc_gem=%#x, tx_ctrl=%#x, vlan_rewrite=%u)\n",
++		 "ZTE PON: Applied %u flow(s), primary GEM=%#x (mc_gem=%#x, tx_ctrl=%#x, vlan_rewrite=%u)\n",
+ 		 count, primary_gem, mc_gem, READ_ONCE(zx279133_tx_pon_control),
+ 		 need_rewrite ? 1 : 0);
+ 	return 0;
+@@ -5690,7 +4853,7 @@
+ 				pon->epon_eop_err_wedged = true;
+ 				dev_warn_ratelimited(
+ 					pon->dev,
+-					"SG351 EPON: EMAC EOP ERR alarm (cnt=%u, total=%u, al=%#x)\n",
++					"ZTE EPON: EMAC EOP ERR alarm (cnt=%u, total=%u, al=%#x)\n",
+ 					pon->epon_eop_err_cnt,
+ 					pon->epon_eop_err_total, al);
+ 			}
+@@ -5740,7 +4903,7 @@
+ 				pon->epon_recov_stage = 0U;
+ 				pon->epon_recov_paused = false;
+ 				dev_info(pon->dev,
+-					 "SG351 EPON: silence expired, running EMAC soft-reset to re-register\n");
++					 "ZTE EPON: silence expired, running EMAC soft-reset to re-register\n");
+ 				zx279133_pon_epon_soft_reset(pon);
+ 			}
+ 		}
+@@ -5948,7 +5111,7 @@
+ 									pon->epon_recov_paused = true;
+ 									pon->epon_stall_since_jiffies = 0;
+ 									dev_info(pon->dev,
+-										 "SG351 EPON: pausing offline stall recovery (no MPCP/RX activity; RegReq=%u DisGate=%u rx=%u)\n",
++										 "ZTE EPON: pausing offline stall recovery (no MPCP/RX activity; RegReq=%u DisGate=%u rx=%u)\n",
+ 										 reg_req, disgate, rx_cnt);
+ 								} else if (mode == ZTE_PON_MODE_10GEPON_ASYM &&
+ 									   pon->epon_recov_stage == 0U &&
+@@ -5962,11 +5125,11 @@
+ 									pon->epon_recov_stage = 1U;
+ 									pon->epon_stall_since_jiffies = jiffies;
+ 									dev_info(pon->dev,
+-										 "SG351 EPON: L1 stall recovery (RegReq=%u DisGate=%u rx=%u)\n",
++										 "ZTE EPON: L1 stall recovery (RegReq=%u DisGate=%u rx=%u)\n",
+ 										 reg_req, disgate, rx_cnt);
+ 								} else {
+ 									dev_info(pon->dev,
+-										 "SG351 EPON: L2 EMAC soft-reset recovery stage=%u (RegReq=%u DisGate=%u rx=%u eop_wedged=%u)\n",
++										 "ZTE EPON: L2 EMAC soft-reset recovery stage=%u (RegReq=%u DisGate=%u rx=%u eop_wedged=%u)\n",
+ 										 pon->epon_recov_stage,
+ 										 reg_req, disgate, rx_cnt,
+ 										 pon->epon_eop_err_wedged ? 1U : 0U);
+@@ -6480,7 +5643,7 @@
+ 	netif_tx_start_all_queues(ndev);
+ 	zx279133_pon_apply_irq_mask(pon);
+ 	zx279133_pon_sync_carriers(pon);
+-	netdev_info(ndev, "SG351 PON: interface UP (mode=%u)\n", pon->pon_mode);
++	netdev_info(ndev, "ZTE PON: interface UP (mode=%u)\n", pon->pon_mode);
+ 	if (pon->wq)
+ 		mod_delayed_work(pon->wq, &pon->pon_work, 0);
+ unlock:
+@@ -6499,7 +5662,7 @@
+ 	eth = pon->eth;
+ 	netif_tx_disable(ndev);
+ 	netif_carrier_off(ndev);
+-	netdev_info(ndev, "SG351 PON: interface DOWN\n");
++	netdev_info(ndev, "ZTE PON: interface DOWN\n");
+ 	mutex_lock(&eth->datapath_lock);
+ 	eth->datapath_users &= ~ZX279133_DATAPATH_USER_PON;
+ 	if (pon->defer_tx_until_configured) {
+@@ -6680,7 +5843,7 @@
+ 	if (!READ_ONCE(eth->hardware_prepared) ||
+ 	    !zx279133_pon_data_carrier_ready(pon) ||
+ 	    !eth->lan_service.ops ||
+-	    !eth->lan_service.ops->sg351_ge_xmit) {
++	    !eth->lan_service.ops->ge_xmit) {
+ 		zx279133_stats_tx_dropped(eth, ndev);
+ 		dev_kfree_skb_any(skb);
+ 		return NETDEV_TX_OK;
+@@ -6695,7 +5858,7 @@
+ 		}
+ 	}
+ 
+-	return eth->lan_service.ops->sg351_ge_xmit(&eth->lan_service, skb,
++	return eth->lan_service.ops->ge_xmit(&eth->lan_service, skb,
+ 						   ndev, 6);
+ }
+ 
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -24,4 +24,4 @@
+ obj-$(CONFIG_ZTE_ZX279133_DIRECT_GE) += zx279133-ge.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_PON) += npu-pon.o
+-npu-pon-y := zx279133-pon.o
++npu-pon-y := zx279133-pon.o zx279133-pon-serdes.o
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -193,10 +193,12 @@
+ struct zte_npu_qos_op_req;
+ struct zte_npu_wan_ports_req;
+ struct zte_npu_tun_op_req;
++struct zte_npu_mesh_roam_req;
+ int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st);
+ int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
+ int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
+ int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
++int zte_nppt_mesh_roam_flush(struct zte_nppt *np, struct zte_npu_mesh_roam_req *req);
+ bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev);
+ bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev);
+ void zte_nppt_rx_flow_get(struct zte_nppt *np);
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -26,121 +26,230 @@
+ #include "zx279133-seddr.h"
+ 
+ /*
+- * Unified 4-Zone PPU Instruction SRAM Layout v2.0 (mcode_intel.bin, 0xef1d7647):
++ * Unified 4-Zone PPU Instruction SRAM Layout v3.0 (ZFP: ZWRT FastPath, 0xef1d7647):
+  *   - Zone B  (PC     0..5271,  5,272 slots): OEM immutable base
+- *   - Zone G  (PC  5272..8191,  2,920 slots): < 8192 CBR-targetable golden core,
+- *     basic-block-minimal MT7916/QCN9224 WOE < 8192 overlay (5640..5715: 76 slots
+- *     on mt76, 8 slots on ath12k, 0 slots on non-WOE), and 2,476-slot contiguous
+- *     Golden Reserve (PC 5716..8191)
++ *   - Zone G  (PC  5272..8191,  2,920 slots): < 8192 CBR-targetable golden core
++ *     (zfp-esp @ 5272..5303, zfp-pppoe @ 5304..5315, Disp1936 @ 5316..5323,
++ *      zfp-x2g5 @ 5324..5355, zfp-l2b @ 5356..5627, zfp-l2b-epon @ 5628..5639,
++ *      zfp-woe-mtk/qca overlay @ 5640..5715, zfp-tnl @ 5716..5723,
++ *      zfp-tnl-rss @ 5724..5747) + 2,444-slot Golden Reserve (PC 5748..8191)
+  *   - Zone E1 (PC  8192..10799, 2,608 slots): Common >= 8192 extension pool
+- *     (rx_hash @ 8192..8907, SG351 @ 8908..8955, ZX279132 SE @ 8956..8971,
+- *      ZX279132 cold-boot SPR zero-prologue @ 8972..9063 [0 golden slots])
++ *     (zfp-rss @ 8192..8907, zfp-onu/pppoe @ 8908..8943, zfp-omci @ 8944..8955,
++ *      ZX279132 SE tramp @ 8956..8971 & cold-boot SPR prologue @ 8972..9063)
+  *   - Zone E2 (PC 10800..12207, 1,408 slots): Accel >= 8192 extension pool
+- *     (D-07/D-14v2/D-15/D-17/WOE-punt @ 10800..10895, mutually-exclusive
+- *      mt76/ath12k WOE >= 8192 overlay @ 10896..11099, D-21/D-13u-eg/D-19/D-20/
+- *      D-22 @ 11100..11163; D-04/D-12 @ 11800..11867) before OEM tail
++ *     (zfp-sqm/acl/wifi/wmm/woe-punt @ 10800..10895, zfp-woe-mtk/qca high
++ *      overlay @ 10896..11099, zfp-l2b-wifi/epon-eg/x2g5-in/usb/x2g5-stub/
++ *      zfp-mesh/zfp-tnl-ret/zfp-tnl-rss-body @ 11100..11315,
++ *      zfp-tun/zfp-frag @ 11800..11867) before OEM tail (12208 / 16304)
+  */
+-#define ZX279133_PPU_ZONE_G_START		5272U
+-#define ZX279133_PPU_CBR_TARGET_LIMIT		8192U
+-#define ZX279133_PPU_ZONE_E1_START		8192U
+-#define ZX279133_PPU_ZONE_E1_END		10800U
+-#define ZX279133_PPU_SQM_PROG_START		10800U
+-#define ZX279133_PPU_SQM_PROG_END		11800U
+-#define ZX279133_PPU_TUN_PROG_START		11800U
+-#define ZX279133_PPU_TUN_PROG_END		12208U
++#define ZFP_ZONE_G_START			5272U
++#define ZFP_CBR_TARGET_LIMIT			8192U
++#define ZFP_ZONE_E1_START			8192U
++#define ZFP_ZONE_E1_END				10800U
++#define ZFP_ZONE_E2A_START			10800U
++#define ZFP_ZONE_E2A_END			11800U
++#define ZFP_ZONE_E2B_START			11800U
++#define ZFP_ZONE_E2B_END			12208U
+ 
+ /* Zone G (< 8192): CBR-targetable core & basic-block-minimal WOE overlay */
+-#define ZX279133_PPU_ESP_D10_PC			5272U
+-#define ZX279133_PPU_ESP_D10_WORDS		32U
+-#define ZX279133_PPU_SG351_PPPOE_PROTO_PC	5304U
+-#define ZX279133_PPU_SG351_PPPOE_PROTO_WORDS	4U
+-#define ZX279133_PPU_SG351_PPPOE_MAIN_PC	5308U
+-#define ZX279133_PPU_SG351_PPPOE_MAIN_WORDS	8U
+-#define ZX279133_PPU_DISP_1936_PC		5316U
+-#define ZX279133_PPU_DISP_1936_WORDS		8U
+-#define ZX279133_PPU_COMP_D20_CORE_PC		5324U
+-#define ZX279133_PPU_COMP_D20_CORE_WORDS	28U
+-#define ZX279133_PPU_COMP_D20_STUB_C_PC		5352U
+-#define ZX279133_PPU_COMP_D20_STUB_C_WORDS	4U
+-#define ZX279133_PPU_L2BR_D13_PC		5356U
+-#define ZX279133_PPU_L2BR_D13_WORDS		128U
+-#define ZX279133_PPU_L2BR_D13_EXT_PC		5484U
+-#define ZX279133_PPU_L2BR_D13_EXT_WORDS		144U
+-#define ZX279133_PPU_L2BR_D13U_IN_PC		5628U
+-#define ZX279133_PPU_L2BR_D13U_IN_WORDS		12U
+-#define ZX279133_PPU_WOE_LOW_OVERLAY_PC		5640U
+-#define ZX279133_PPU_WOE_LOW_OVERLAY_WORDS	76U
+-#define ZX279133_PPU_WIFI_D16A_LOW_PC		5640U
+-#define ZX279133_PPU_WIFI_D16A_LOW_WORDS	24U
+-#define ZX279132_PPU_WIFI_D16A_LOW_WORDS	20U
+-#define ZX279133_PPU_WIFI_D16B_LOW_PC		5664U
+-#define ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS	40U
+-#define ZX279133_PPU_WIFI_D16B_CBR_LOW_PC	5704U
+-#define ZX279133_PPU_WIFI_D16B_CBR_LOW_WORDS	12U
+-#define ZX279133_PPU_WIFI_D16B_LOW_WORDS	52U
+-#define ZX279133_PPU_WIFI_D18B_LOW_PC		5640U
+-#define ZX279133_PPU_WIFI_D18B_LOW_WORDS	8U
+-#define ZX279133_PPU_GOLDEN_RESERVE_PC		5716U
++#define ZFP_ESP_PC				5272U
++#define ZFP_ESP_WORDS				32U
++#define ZFP_PPPOE_PROTO_PC			5304U
++#define ZFP_PPPOE_PROTO_WORDS			4U
++#define ZFP_PPPOE_MAIN_PC			5308U
++#define ZFP_PPPOE_MAIN_WORDS			8U
++#define ZFP_DISP_1936_PC			5316U
++#define ZFP_DISP_1936_WORDS			8U
++#define ZFP_X2G5_CORE_PC			5324U
++#define ZFP_X2G5_CORE_WORDS			28U
++#define ZFP_X2G5_STUB_C_PC			5352U
++#define ZFP_X2G5_STUB_C_WORDS			4U
++#define ZFP_L2B_PC				5356U
++#define ZFP_L2B_WORDS				128U
++#define ZFP_L2B_EXT_PC				5484U
++#define ZFP_L2B_EXT_WORDS			144U
++#define ZFP_L2B_EPON_IN_PC			5628U
++#define ZFP_L2B_EPON_IN_WORDS			12U
++#define ZFP_WOE_LOW_OVERLAY_PC			5640U
++#define ZFP_WOE_LOW_OVERLAY_WORDS		76U
++#define ZFP_WOE_MTK_TX_LOW_PC			5640U
++#define ZFP_WOE_MTK_TX_LOW_WORDS		24U
++#define ZFP_WOE_MTK_TX_LOW_132_WORDS		20U
++#define ZFP_WOE_MTK_RX_LOW_PC			5664U
++#define ZFP_WOE_MTK_RX_UC_LOW_WORDS		40U
++#define ZFP_WOE_MTK_RX_CBR_LOW_PC		5704U
++#define ZFP_WOE_MTK_RX_CBR_LOW_WORDS		12U
++#define ZFP_WOE_MTK_RX_LOW_WORDS		52U
++#define ZFP_WOE_QCA_RX_LOW_PC			5640U
++#define ZFP_WOE_QCA_RX_LOW_WORDS		8U
++#define ZFP_TNL_DISP_PC				5716U
++#define ZFP_TNL_DISP_WORDS			8U
++#define ZFP_TNL_RSS_DISP_PC			5724U
++#define ZFP_TNL_RSS_DISP_WORDS			24U
++#define ZFP_GOLDEN_RESERVE_PC			5748U
+ 
+ /* Zone E1 (8192..10799): Common >= 8192 zero-self-CBR extension modules */
+-#define ZX279133_PPU_RX_HASH0_PC		8192U
+-#define ZX279133_PPU_RX_HASH0_WORDS		268U
+-#define ZX279133_PPU_RX_HASH1_PC		8460U
+-#define ZX279133_PPU_RX_HASH1_WORDS		276U
+-#define ZX279133_PPU_RX_HASH2_PC		8736U
+-#define ZX279133_PPU_RX_HASH2_WORDS		172U
+-#define ZX279133_PPU_SG351_V4_PREP_PC		8908U
+-#define ZX279133_PPU_SG351_V6_PREP_PC		8912U
+-#define ZX279133_PPU_SG351_UP_EGRESS_PC		8916U
+-#define ZX279133_PPU_SG351_POP_PROTO_PC		8920U
+-#define ZX279133_PPU_SG351_PPPOE_RET_PC		8924U
+-#define ZX279133_PPU_SG351_V6_PPPOE_PC		8928U
+-#define ZX279133_PPU_SG351_XMAC0_CTRL_PC	8936U
+-#define ZX279133_PPU_SG351_OMCI_RX_PC		8944U
+-#define ZX279133_PPU_SG351_EXT_END_PC		8956U
++#define ZFP_RSS0_PC				8192U
++#define ZFP_RSS0_WORDS				268U
++#define ZFP_RSS1_PC				8460U
++#define ZFP_RSS1_WORDS				276U
++#define ZFP_RSS2_PC				8736U
++#define ZFP_RSS2_WORDS				172U
++#define ZFP_ONU_V4_PREP_PC			8908U
++#define ZFP_ONU_V6_PREP_PC			8912U
++#define ZFP_ONU_UP_EGRESS_PC			8916U
++#define ZFP_PPPOE_POP_PROTO_PC			8920U
++#define ZFP_PPPOE_RET_PC			8924U
++#define ZFP_PPPOE_V6_PC				8928U
++#define ZFP_ONU_XMAC0_CTRL_PC			8936U
++#define ZFP_OMCI_RX_PC				8944U
++#define ZFP_ONU_EXT_END_PC			8956U
+ 
+ /* Zone E2 (10800..12207): Accel >= 8192 extension & dual WOE high overlay */
+-#define ZX279133_PPU_SQM_D07_PC			10800U
+-#define ZX279133_PPU_SQM_D07_WORDS		8U
+-#define ZX279133_PPU_SG351_D14_V2_PC		10808U
+-#define ZX279133_PPU_SG351_D14_V2_WORDS		16U
+-#define ZX279133_PPU_WIFI_D15A_PC		10824U
+-#define ZX279133_PPU_WIFI_D15A_WORDS		16U
+-#define ZX279133_PPU_WIFI_D15B_PC		10840U
+-#define ZX279133_PPU_WIFI_D15B_WORDS		8U
+-#define ZX279133_PPU_WIFI_D17_PC		10848U
+-#define ZX279133_PPU_WIFI_D17_WORDS		28U
+-#define ZX279133_PPU_WIFI_D16B_PUNT_PC		10876U
+-#define ZX279133_PPU_WIFI_D16B_PUNT_WORDS	20U
+-#define ZX279133_PPU_WOE_HIGH_OVERLAY_PC	10896U
+-#define ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS	204U
+-#define ZX279133_PPU_WIFI_D16A_EXT_PC		10896U
+-#define ZX279133_PPU_WIFI_D16A_EXT_WORDS	28U
+-#define ZX279133_PPU_WIFI_D16A_MC_EXT_PC	10910U
+-#define ZX279132_PPU_WIFI_D16A_EXT_WORDS	16U
+-#define ZX279132_PPU_WIFI_D16A_MC_EXT_PC	10908U
+-#define ZX279133_PPU_WIFI_D16B_EXT_PC		10924U
+-#define ZX279132_PPU_WIFI_D16B_EXT_PC		10912U
+-#define ZX279133_PPU_WIFI_D16B_EXT_WORDS	176U
+-#define ZX279133_PPU_WIFI_D18A_PC		10896U
+-#define ZX279133_PPU_WIFI_D18A_WORDS		40U
+-#define ZX279133_PPU_WIFI_D18B_EXT_PC		10936U
+-#define ZX279133_PPU_WIFI_D18B_EXT_WORDS	92U
+-#define ZX279133_PPU_L2BR_D21_PC		11100U
+-#define ZX279133_PPU_L2BR_D21_WORDS		16U
+-#define ZX279133_PPU_L2BR_D13U_EG_PC		11116U
+-#define ZX279133_PPU_L2BR_D13U_EG_WORDS		8U
+-#define ZX279133_PPU_L2BR_D13U_WORDS		(ZX279133_PPU_L2BR_D13U_IN_WORDS + \
+-						 ZX279133_PPU_L2BR_D13U_EG_WORDS)
+-#define ZX279133_PPU_COMP_D19_PC		11124U
+-#define ZX279133_PPU_COMP_D20_STUB_A_PC		11128U
+-#define ZX279133_PPU_COMP_D20_STUB_B_PC		11132U
+-#define ZX279133_PPU_COMP_EXT_WORDS		12U
++#define ZFP_SQM_PC				10800U
++#define ZFP_SQM_WORDS				8U
++#define ZFP_ACL_PC				10808U
++#define ZFP_ACL_WORDS				16U
++#define ZFP_WIFI_TX_PC				10824U
++#define ZFP_WIFI_TX_WORDS			16U
++#define ZFP_WIFI_RX_PC				10840U
++#define ZFP_WIFI_RX_WORDS			8U
++#define ZFP_WMM_PC				10848U
++#define ZFP_WMM_WORDS				28U
++#define ZFP_WOE_PUNT_PC				10876U
++#define ZFP_WOE_PUNT_WORDS			20U
++#define ZFP_WOE_HIGH_OVERLAY_PC			10896U
++#define ZFP_WOE_HIGH_OVERLAY_WORDS		204U
++#define ZFP_WOE_MTK_TX_EXT_PC			10896U
++#define ZFP_WOE_MTK_TX_EXT_WORDS		28U
++#define ZFP_WOE_MTK_TX_MC_EXT_PC		10910U
++#define ZFP_WOE_MTK_TX_EXT_132_WORDS		16U
++#define ZFP_WOE_MTK_TX_MC_EXT_132_PC		10908U
++#define ZFP_WOE_MTK_RX_EXT_PC			10924U
++#define ZFP_WOE_MTK_RX_EXT_132_PC		10912U
++#define ZFP_WOE_MTK_RX_EXT_WORDS		176U
++#define ZFP_WOE_QCA_TX_PC			10896U
++#define ZFP_WOE_QCA_TX_WORDS			40U
++#define ZFP_WOE_QCA_RX_EXT_PC			10936U
++#define ZFP_WOE_QCA_RX_EXT_WORDS		92U
++#define ZFP_L2B_WIFI_PC				11100U
++#define ZFP_L2B_WIFI_WORDS			16U
++#define ZFP_L2B_EPON_EG_PC			11116U
++#define ZFP_L2B_EPON_EG_WORDS			8U
++#define ZFP_L2B_EPON_WORDS			(ZFP_L2B_EPON_IN_WORDS + ZFP_L2B_EPON_EG_WORDS)
++#define ZFP_X2G5_IN_PC				11124U
++#define ZFP_X2G5_IN_WORDS			12U
++#define ZFP_X2G5_STUB_A_PC			11164U
++#define ZFP_X2G5_STUB_A_WORDS			8U
++#define ZFP_X2G5_STUB_B_PC			11172U
++#define ZFP_X2G5_STUB_B_WORDS			8U
++#define ZFP_X2G5_STUB_WORDS			16U
++#define ZFP_MESH_PC				11180U
++#define ZFP_MESH_WORDS				16U
++#define ZFP_TNL_RET_PC				11196U
++#define ZFP_TNL_RET_WORDS			4U
++#define ZFP_TNL_RSS_BODY_PC			11200U
++#define ZFP_TNL_RSS_BODY_WORDS			116U
++#define ZFP_TUN_PC				11800U
++#define ZFP_TUN_WORDS				56U
++#define ZFP_FRAG_PC				11856U
++#define ZFP_FRAG_WORDS				12U
+ #define ZX279133_MAX_L2_PON_BRIDGES		4U
+-#define ZX279133_PPU_TUN_D04_PC			11800U
+-#define ZX279133_PPU_TUN_D04_WORDS		56U
+-#define ZX279133_PPU_TUN_D12_PC			11856U
+-#define ZX279133_PPU_TUN_D12_WORDS		12U
++
++/* Backwards-compatible aliases to ZFP_* semantic accelerator identifiers */
++#define ZX279133_PPU_ZONE_G_START		ZFP_ZONE_G_START
++#define ZX279133_PPU_CBR_TARGET_LIMIT		ZFP_CBR_TARGET_LIMIT
++#define ZX279133_PPU_ZONE_E1_START		ZFP_ZONE_E1_START
++#define ZX279133_PPU_ZONE_E1_END		ZFP_ZONE_E1_END
++#define ZX279133_PPU_SQM_PROG_START		ZFP_ZONE_E2A_START
++#define ZX279133_PPU_SQM_PROG_END		ZFP_ZONE_E2A_END
++#define ZX279133_PPU_TUN_PROG_START		ZFP_ZONE_E2B_START
++#define ZX279133_PPU_TUN_PROG_END		ZFP_ZONE_E2B_END
++#define ZX279133_PPU_ESP_D10_PC			ZFP_ESP_PC
++#define ZX279133_PPU_ESP_D10_WORDS		ZFP_ESP_WORDS
++#define ZX279133_PPU_SG351_PPPOE_PROTO_PC	ZFP_PPPOE_PROTO_PC
++#define ZX279133_PPU_SG351_PPPOE_PROTO_WORDS	ZFP_PPPOE_PROTO_WORDS
++#define ZX279133_PPU_SG351_PPPOE_MAIN_PC	ZFP_PPPOE_MAIN_PC
++#define ZX279133_PPU_SG351_PPPOE_MAIN_WORDS	ZFP_PPPOE_MAIN_WORDS
++#define ZX279133_PPU_DISP_1936_PC		ZFP_DISP_1936_PC
++#define ZX279133_PPU_DISP_1936_WORDS		ZFP_DISP_1936_WORDS
++#define ZX279133_PPU_COMP_D20_CORE_PC		ZFP_X2G5_CORE_PC
++#define ZX279133_PPU_COMP_D20_CORE_WORDS	ZFP_X2G5_CORE_WORDS
++#define ZX279133_PPU_COMP_D20_STUB_C_PC		ZFP_X2G5_STUB_C_PC
++#define ZX279133_PPU_COMP_D20_STUB_C_WORDS	ZFP_X2G5_STUB_C_WORDS
++#define ZX279133_PPU_L2BR_D13_PC		ZFP_L2B_PC
++#define ZX279133_PPU_L2BR_D13_WORDS		ZFP_L2B_WORDS
++#define ZX279133_PPU_L2BR_D13_EXT_PC		ZFP_L2B_EXT_PC
++#define ZX279133_PPU_L2BR_D13_EXT_WORDS		ZFP_L2B_EXT_WORDS
++#define ZX279133_PPU_L2BR_D13U_IN_PC		ZFP_L2B_EPON_IN_PC
++#define ZX279133_PPU_L2BR_D13U_IN_WORDS		ZFP_L2B_EPON_IN_WORDS
++#define ZX279133_PPU_WOE_LOW_OVERLAY_PC		ZFP_WOE_LOW_OVERLAY_PC
++#define ZX279133_PPU_WOE_LOW_OVERLAY_WORDS	ZFP_WOE_LOW_OVERLAY_WORDS
++#define ZX279133_PPU_WIFI_D16A_LOW_PC		ZFP_WOE_MTK_TX_LOW_PC
++#define ZX279133_PPU_WIFI_D16A_LOW_WORDS	ZFP_WOE_MTK_TX_LOW_WORDS
++#define ZX279132_PPU_WIFI_D16A_LOW_WORDS	ZFP_WOE_MTK_TX_LOW_132_WORDS
++#define ZX279133_PPU_WIFI_D16B_LOW_PC		ZFP_WOE_MTK_RX_LOW_PC
++#define ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS	ZFP_WOE_MTK_RX_UC_LOW_WORDS
++#define ZX279133_PPU_WIFI_D16B_CBR_LOW_PC	ZFP_WOE_MTK_RX_CBR_LOW_PC
++#define ZX279133_PPU_WIFI_D16B_CBR_LOW_WORDS	ZFP_WOE_MTK_RX_CBR_LOW_WORDS
++#define ZX279133_PPU_WIFI_D16B_LOW_WORDS	ZFP_WOE_MTK_RX_LOW_WORDS
++#define ZX279133_PPU_WIFI_D18B_LOW_PC		ZFP_WOE_QCA_RX_LOW_PC
++#define ZX279133_PPU_WIFI_D18B_LOW_WORDS	ZFP_WOE_QCA_RX_LOW_WORDS
++#define ZX279133_PPU_GOLDEN_RESERVE_PC		ZFP_GOLDEN_RESERVE_PC
++#define ZX279133_PPU_RX_HASH0_PC		ZFP_RSS0_PC
++#define ZX279133_PPU_RX_HASH0_WORDS		ZFP_RSS0_WORDS
++#define ZX279133_PPU_RX_HASH1_PC		ZFP_RSS1_PC
++#define ZX279133_PPU_RX_HASH1_WORDS		ZFP_RSS1_WORDS
++#define ZX279133_PPU_RX_HASH2_PC		ZFP_RSS2_PC
++#define ZX279133_PPU_RX_HASH2_WORDS		ZFP_RSS2_WORDS
++#define ZX279133_PPU_SG351_V4_PREP_PC		ZFP_ONU_V4_PREP_PC
++#define ZX279133_PPU_SG351_V6_PREP_PC		ZFP_ONU_V6_PREP_PC
++#define ZX279133_PPU_SG351_UP_EGRESS_PC		ZFP_ONU_UP_EGRESS_PC
++#define ZX279133_PPU_SG351_POP_PROTO_PC		ZFP_PPPOE_POP_PROTO_PC
++#define ZX279133_PPU_SG351_PPPOE_RET_PC		ZFP_PPPOE_RET_PC
++#define ZX279133_PPU_SG351_V6_PPPOE_PC		ZFP_PPPOE_V6_PC
++#define ZX279133_PPU_SG351_XMAC0_CTRL_PC	ZFP_ONU_XMAC0_CTRL_PC
++#define ZX279133_PPU_SG351_OMCI_RX_PC		ZFP_OMCI_RX_PC
++#define ZX279133_PPU_SG351_EXT_END_PC		ZFP_ONU_EXT_END_PC
++#define ZX279133_PPU_SQM_D07_PC			ZFP_SQM_PC
++#define ZX279133_PPU_SQM_D07_WORDS		ZFP_SQM_WORDS
++#define ZX279133_PPU_SG351_D14_V2_PC		ZFP_ACL_PC
++#define ZX279133_PPU_SG351_D14_V2_WORDS		ZFP_ACL_WORDS
++#define ZX279133_PPU_WIFI_D15A_PC		ZFP_WIFI_TX_PC
++#define ZX279133_PPU_WIFI_D15A_WORDS		ZFP_WIFI_TX_WORDS
++#define ZX279133_PPU_WIFI_D15B_PC		ZFP_WIFI_RX_PC
++#define ZX279133_PPU_WIFI_D15B_WORDS		ZFP_WIFI_RX_WORDS
++#define ZX279133_PPU_WIFI_D17_PC		ZFP_WMM_PC
++#define ZX279133_PPU_WIFI_D17_WORDS		ZFP_WMM_WORDS
++#define ZX279133_PPU_WIFI_D16B_PUNT_PC		ZFP_WOE_PUNT_PC
++#define ZX279133_PPU_WIFI_D16B_PUNT_WORDS	ZFP_WOE_PUNT_WORDS
++#define ZX279133_PPU_WOE_HIGH_OVERLAY_PC	ZFP_WOE_HIGH_OVERLAY_PC
++#define ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS	ZFP_WOE_HIGH_OVERLAY_WORDS
++#define ZX279133_PPU_WIFI_D16A_EXT_PC		ZFP_WOE_MTK_TX_EXT_PC
++#define ZX279133_PPU_WIFI_D16A_EXT_WORDS	ZFP_WOE_MTK_TX_EXT_WORDS
++#define ZX279133_PPU_WIFI_D16A_MC_EXT_PC	ZFP_WOE_MTK_TX_MC_EXT_PC
++#define ZX279132_PPU_WIFI_D16A_EXT_WORDS	ZFP_WOE_MTK_TX_EXT_132_WORDS
++#define ZX279132_PPU_WIFI_D16A_MC_EXT_PC	ZFP_WOE_MTK_TX_MC_EXT_132_PC
++#define ZX279133_PPU_WIFI_D16B_EXT_PC		ZFP_WOE_MTK_RX_EXT_PC
++#define ZX279132_PPU_WIFI_D16B_EXT_PC		ZFP_WOE_MTK_RX_EXT_132_PC
++#define ZX279133_PPU_WIFI_D16B_EXT_WORDS	ZFP_WOE_MTK_RX_EXT_WORDS
++#define ZX279133_PPU_WIFI_D18A_PC		ZFP_WOE_QCA_TX_PC
++#define ZX279133_PPU_WIFI_D18A_WORDS		ZFP_WOE_QCA_TX_WORDS
++#define ZX279133_PPU_WIFI_D18B_EXT_PC		ZFP_WOE_QCA_RX_EXT_PC
++#define ZX279133_PPU_WIFI_D18B_EXT_WORDS	ZFP_WOE_QCA_RX_EXT_WORDS
++#define ZX279133_PPU_L2BR_D21_PC		ZFP_L2B_WIFI_PC
++#define ZX279133_PPU_L2BR_D21_WORDS		ZFP_L2B_WIFI_WORDS
++#define ZX279133_PPU_L2BR_D13U_EG_PC		ZFP_L2B_EPON_EG_PC
++#define ZX279133_PPU_L2BR_D13U_EG_WORDS		ZFP_L2B_EPON_EG_WORDS
++#define ZX279133_PPU_L2BR_D13U_WORDS		ZFP_L2B_EPON_WORDS
++#define ZX279133_PPU_COMP_D19_PC		ZFP_X2G5_IN_PC
++#define ZX279133_PPU_COMP_D20_STUB_A_PC		ZFP_X2G5_STUB_A_PC
++#define ZX279133_PPU_COMP_D20_STUB_B_PC		ZFP_X2G5_STUB_B_PC
++#define ZX279133_PPU_COMP_EXT_WORDS		ZFP_X2G5_IN_WORDS
++#define ZX279133_PPU_TUN_D04_PC			ZFP_TUN_PC
++#define ZX279133_PPU_TUN_D04_WORDS		ZFP_TUN_WORDS
++#define ZX279133_PPU_TUN_D12_PC			ZFP_FRAG_PC
++#define ZX279133_PPU_TUN_D12_WORDS		ZFP_FRAG_WORDS
+ #define ZX279133_PPU_META3_HASH_VALID	BIT(31)
+ #define ZX279133_PPU_META3_TUN_HINT	BIT(30)
+ #define ZX279133_PPU_META3_L3_UNFRAG	BIT(29)
+@@ -173,6 +282,8 @@
+ #define ZX279133_ZX201_TAG_LEN		4
+ #define ZX279133_ZX201_TAG_TPID		0x0703U
+ #define ZX279133_ZX201_OMCI_TPID	0x0701U
++#define ZX279133_ZX201_FTTR_TPID	0x0702U
++#define ZX279133_ZX201_FTTR_UNI_PORT	56U
+ #define ZX279133_ZX201_UNI_PORT		57U
+ #define ZX279133_ZX201_RJ45_RX_PORT	58U
+ #define ZX279133_DATAPATH_USER_WAN	BIT(0)
+@@ -571,7 +682,8 @@
+ #define ZX279133_GLB_OAM_EN		0x10
+ #define ZX279133_GLB_OAM_MASK		GENMASK(19, 14)
+ #define ZX279133_GLB_OAM_VALUE		0xf0000
+-#define ZX279133_GLB_OAM_SG351_VALUE	0xf8000
++#define ZX279133_GLB_OAM_DIRECT_VALUE	0xf8000
++#define ZX279133_GLB_OAM_SG351_VALUE	ZX279133_GLB_OAM_DIRECT_VALUE
+ 
+ #define ZX279133_SE_PARSER_RAM_DONE	0x40008
+ #define ZX279133_SE_PARSER_DEBUG_CFG	0x400c0
+@@ -1080,7 +1192,7 @@
+ 	 */
+ 	unsigned long lan_wan_vports;
+ 	/*
+-	 * Direct SG351 hardware ports marked WAN via sysfs, indexed by HW port;
++	 * Direct GE/ONU hardware ports marked WAN via sysfs, indexed by HW port;
+ 	 * written under datapath_lock.
+ 	 */
+ 	unsigned long multi_wan_ports;
+@@ -1292,6 +1404,9 @@
+ 	bool rx_hash_active;
+ 	bool rx_hash_ipv6_active;
+ 	bool rx_hash_esp_active;
++	bool zfp_tnl_4in6_active;
++	bool zfp_tnl_rss_active;
++	bool zfp_mesh_loaded;
+ 	bool ppu_tun_ext_active;
+ 	u64 ppu_tun_d04_prog[ZX279133_PPU_TUN_D04_WORDS];
+ 	atomic64_t rx_esp_hash_packets;
+@@ -1634,7 +1749,7 @@
+ void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
+ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
+ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
+-int zx279133_sg351_ports_bringup(struct zx279133_eth *eth);
++int zx279133_direct_ports_bringup(struct zx279133_eth *eth);
+ int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth);
+ int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth);
+ void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx);
+--- a/drivers/net/ethernet/zte/zx279133-host.h
++++ b/drivers/net/ethernet/zte/zx279133-host.h
+@@ -76,4 +76,6 @@
+ 			bool upload, bool download);
+ void zx279133_host_watch(struct zx279133_host_manager *manager,
+ 			 u8 slot, const u8 *mac);
++u32 zx279133_hosts_flush_roam_mac(struct zx279133_host_manager *manager,
++				  const u8 *mac, u16 vid, bool all_backhaul);
+ #endif
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -189,7 +189,7 @@
+ 	/*
+ 	 * Inline SDT9 row -> PPU response 0x24 (6-bit downward shift in w[0]):
+ 	 *  - bits 33:28 (w[1][1:0]:w[0][31:28]) -> 0x24[27:22]: port (0 = PON)
+-	 *  - bits 19:16 (w[0][19:16])           -> 0x24[13:10]: D-13 l2_br_mask
++	 *  - bits 19:16 (w[0][19:16])           -> 0x24[13:10]: zfp-l2b l2_br_mask
+ 	 *  - bits 15:4  (w[0][15:4])            -> 0x24[9:0]+ : MAC rate-limit
+ 	 *  - w[1][22:5]                         -> 18-bit SE HW 1-bit age_idx
+ 	 *    (OEM np.ko:__se_hash_table_set_by_sdt_info @ 0x835e8..0x8392c)
+@@ -1300,7 +1300,7 @@
+ 			learning_ok = info->added_by_user ||
+ 				      br_port_flag_is_set(dev, BR_LEARNING);
+ 			/*
+-			 * D-13 / D-21 forward unicast L2 frames entirely in PPU
++			 * zfp-l2b / zfp-l2b-wifi forward unicast L2 frames entirely in PPU
+ 			 * hardware, so software br_fdb receives zero unicast
+ 			 * refreshes and fires ageing DEL after 300s. Preserve
+ 			 * active NPU bridge FDB entries across SW ageing while
+@@ -1680,7 +1680,7 @@
+ 	/* The existing inline SDT9 row maps OEM response port bit 54 to
+ 	 * row bit 28 (the same 26-bit shift for adjacent action fields).
+ 	 * OEM mac_table_add: source enable=31, destination=30, index=32..41.
+-	 * Preserve both port/MAC/VID and D-13 l2_br_mask fields.
++	 * Preserve both port/MAC/VID and zfp-l2b l2_br_mask fields.
+ 	 */
+ 	zx279133_host_entry_build_full(words, host->mac, host->port,
+ 				       host->l2_br_mask, slot, upload,
+@@ -1707,3 +1707,37 @@
+ 		eth_zero_addr(manager->policy_watch[slot]);
+ 	spin_unlock_bh(&manager->event_lock);
+ }
++
++u32 zx279133_hosts_flush_roam_mac(struct zx279133_host_manager *manager,
++				  const u8 *mac, u16 vid, bool all_backhaul)
++{
++	u32 flushed = 0;
++	unsigned int i;
++
++	if (!manager)
++		return 0;
++
++	spin_lock_bh(&manager->event_lock);
++	if (manager->l2_fdb_cache) {
++		for (i = 0; i < ZX279133_L2_FDB_CACHE_MAX; i++) {
++			struct zx279133_l2_fdb_rec *r = &manager->l2_fdb_cache[i];
++
++			if (!r->used)
++				continue;
++			if (!all_backhaul &&
++			    (!mac || !ether_addr_equal(r->mac, mac)))
++				continue;
++			if (vid && r->vid != vid)
++				continue;
++			r->used = false;
++			r->aged_in_sw = false;
++			r->is_static = false;
++			flushed++;
++		}
++	}
++	spin_unlock_bh(&manager->event_lock);
++
++	zx279133_hosts_queue_l2_sync_ext(manager);
++	zx279133_hosts_queue_sync_ext(manager);
++	return flushed;
++}
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -2915,12 +2915,12 @@
+ 	return zx279133_vlan_config_sync(zx279133_lan_service_to_eth(service), vids);
+ }
+ 
+-static void __iomem *zx279133_sg351_get_nppt_base(struct zx279133_lan_service *service)
++static void __iomem *zx279133_get_nppt_base(struct zx279133_lan_service *service)
+ {
+ 	return zx279133_lan_service_to_eth(service)->base;
+ }
+ 
+-static int zx279133_sg351_ge_register(struct zx279133_lan_service *service,
++static int zx279133_ge_register(struct zx279133_lan_service *service,
+ 				      u8 port_idx, u8 mac_idx, u8 hw_port,
+ 				      struct net_device *ndev)
+ {
+@@ -2942,7 +2942,7 @@
+ 	return 0;
+ }
+ 
+-static void zx279133_sg351_ge_unregister(struct zx279133_lan_service *service,
++static void zx279133_ge_unregister(struct zx279133_lan_service *service,
+ 					u8 port_idx)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+@@ -2974,7 +2974,7 @@
+ 	synchronize_net();
+ }
+ 
+-static int zx279133_sg351_ge_open(struct zx279133_lan_service *service,
++static int zx279133_ge_open(struct zx279133_lan_service *service,
+ 				  u8 port_idx)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+@@ -3056,7 +3056,7 @@
+ 	return ret;
+ }
+ 
+-static void zx279133_sg351_ge_stop(struct zx279133_lan_service *service,
++static void zx279133_ge_stop(struct zx279133_lan_service *service,
+ 				   u8 port_idx)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+@@ -3070,7 +3070,7 @@
+ 	mutex_unlock(&eth->datapath_lock);
+ }
+ 
+-static void zx279133_sg351_ge_link_up(struct zx279133_lan_service *service,
++static void zx279133_ge_link_up(struct zx279133_lan_service *service,
+ 				      u8 mac_idx, int speed, int duplex)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+@@ -3091,7 +3091,7 @@
+ 	zx279133_wan_port_schedule_sync(eth);
+ }
+ 
+-static void zx279133_sg351_ge_link_down(struct zx279133_lan_service *service,
++static void zx279133_ge_link_down(struct zx279133_lan_service *service,
+ 					u8 mac_idx)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+@@ -3109,7 +3109,7 @@
+ 	zx279133_wan_port_schedule_sync(eth);
+ }
+ 
+-static netdev_tx_t zx279133_sg351_ge_xmit(struct zx279133_lan_service *service,
++static netdev_tx_t zx279133_ge_xmit(struct zx279133_lan_service *service,
+ 					  struct sk_buff *skb,
+ 					  struct net_device *ndev, u8 hw_port)
+ {
+@@ -3123,21 +3123,21 @@
+ 	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
+ }
+ 
+-static void zx279133_sg351_ge_rx_mode(struct zx279133_lan_service *service)
++static void zx279133_ge_rx_mode(struct zx279133_lan_service *service)
+ {
+ 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+ 
+ 	schedule_work(&eth->rx_mode_work);
+ }
+ 
+-static int zx279133_sg351_ge_vlan_update(struct zx279133_lan_service *service,
++static int zx279133_ge_vlan_update(struct zx279133_lan_service *service,
+ 					 __be16 proto, u16 vid, bool add)
+ {
+ 	return zx279133_wan_vlan_update(zx279133_lan_service_to_eth(service),
+ 					proto, vid, add);
+ }
+ 
+-/* The SG351 PON child shares the IDM rings with the four Ethernet ports. */
++/* The ZTE PON child shares the IDM rings with the direct Ethernet ports. */
+ int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath)
+ {
+ 	int ret;
+@@ -3230,14 +3230,14 @@
+ 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
+ 	.port_wan_set = zx279133_lan_port_wan_set,
+ 	.vlan_sync = zx279133_lan_vlan_sync,
+-	.sg351_ge_register = zx279133_sg351_ge_register,
+-	.sg351_ge_unregister = zx279133_sg351_ge_unregister,
+-	.sg351_ge_open = zx279133_sg351_ge_open,
+-	.sg351_ge_stop = zx279133_sg351_ge_stop,
+-	.sg351_ge_link_up = zx279133_sg351_ge_link_up,
+-	.sg351_ge_link_down = zx279133_sg351_ge_link_down,
+-	.sg351_ge_xmit = zx279133_sg351_ge_xmit,
+-	.sg351_get_nppt_base = zx279133_sg351_get_nppt_base,
+-	.sg351_ge_rx_mode = zx279133_sg351_ge_rx_mode,
+-	.sg351_ge_vlan_update = zx279133_sg351_ge_vlan_update,
++	.ge_register = zx279133_ge_register,
++	.ge_unregister = zx279133_ge_unregister,
++	.ge_open = zx279133_ge_open,
++	.ge_stop = zx279133_ge_stop,
++	.ge_link_up = zx279133_ge_link_up,
++	.ge_link_down = zx279133_ge_link_down,
++	.ge_xmit = zx279133_ge_xmit,
++	.get_nppt_base = zx279133_get_nppt_base,
++	.ge_rx_mode = zx279133_ge_rx_mode,
++	.ge_vlan_update = zx279133_ge_vlan_update,
+ };
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -1297,12 +1297,14 @@
+ 		return -ENODEV;
+ 
+ 	return sysfs_emit(buf,
+-			  "enabled=%u active=%u ipv6=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
++			  "enabled=%u active=%u ipv6=%u zfp_esp_pc=%u..%u zfp_tnl_4in6=%u zfp_tnl_rss=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
+ 			  !eth->is_zx279132 && zx279133_np_esp_rss_enabled(),
+ 			  READ_ONCE(eth->rx_hash_esp_active),
+ 			  READ_ONCE(eth->rx_hash_ipv6_active),
+-			  ZX279133_PPU_ESP_D10_PC,
+-			  ZX279133_PPU_ESP_D10_PC + ZX279133_PPU_ESP_D10_WORDS - 1U,
++			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
++			  READ_ONCE(eth->zfp_tnl_4in6_active) ? 1U : 0U,
++			  READ_ONCE(eth->zfp_tnl_rss_active) ? 1U : 0U,
++			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
+ 			  (long long)atomic64_read(&eth->rx_esp_hash_packets));
+ }
+ static DEVICE_ATTR_RO(npu_esp_rss);
+@@ -1393,8 +1395,8 @@
+ 		"enabled=%u active=%u auto=%u route=%u ppu_armed=%u ppu_pc=%u..%u tun_dev=%s bound_dev=%s tun_devs=%s lan_dev=%s lan_gw_mac=%pM lan_net=%pI4 lan_mask=%pI4 fakeip4=%pI4/%u fakeip6=%pI6c/%u bypass_ports=%s bypass_ips=%s rx_xmit_packets=%llu rx_xmit_bytes=%llu rx_csum_valid=%llu rx_route_hits=%llu rx_bypass_hits=%llu rx_ring_drops=%llu rx_fallbacks=%llu\n",
+ 		eth->tun_cfg.enabled, !!ctx, eth->tun_cfg.auto_discover,
+ 		eth->tun_cfg.route_fib, READ_ONCE(eth->ppu_tun_ext_active),
+-		ZX279133_PPU_TUN_D04_PC,
+-		ZX279133_PPU_TUN_D04_PC + ZX279133_PPU_TUN_D04_WORDS - 1U,
++		ZFP_TUN_PC,
++		ZFP_TUN_PC + ZFP_TUN_WORDS - 1U,
+ 		eth->tun_cfg.tun_name[0] ? eth->tun_cfg.tun_name : "auto",
+ 		(ctx && ctx->tun_dev) ? ctx->tun_dev->name : "none",
+ 		devs_list,
+--- a/drivers/net/ethernet/zte/zx279133-usb.h
++++ b/drivers/net/ethernet/zte/zx279133-usb.h
+@@ -11,15 +11,18 @@
+ #include <linux/workqueue.h>
+ 
+ /*
+- * D-22 (Zone E2 PC 11136..11163, 28 words; dispatched via unified PC 1936
++ * zfp-usb (Zone E2 PC 11136..11163, 28 words; dispatched via unified PC 1936
+  * flat header at PC 5316..5323 slot +1/+5 -> PC 11148, 0 extra golden slots):
+  *  - 11136..11147: SMAC0 (hw_port 1) shaped loopback egress -> IDM RX Q11
+  *                  stamped with desc->metadata[3] = 0x55538000 ('US' | BIT(15)).
+  *  - 11148..11163: USB WAN downstream ingress -> PC 561 (in_port = 47, WAN attr).
+  */
+-#define ZX279133_PPU_USB_D22_PC		11136U
+-#define ZX279133_PPU_USB_D22C_PC	11148U
+-#define ZX279133_PPU_USB_D22_WORDS	28U
++#define ZFP_USB_PC			11136U
++#define ZFP_USB_IN_PC			11148U
++#define ZFP_USB_WORDS			28U
++#define ZX279133_PPU_USB_D22_PC		ZFP_USB_PC
++#define ZX279133_PPU_USB_D22C_PC	ZFP_USB_IN_PC
++#define ZX279133_PPU_USB_D22_WORDS	ZFP_USB_WORDS
+ #define ZX279133_PPU_META3_USB_MASK	0xffff8000U
+ #define ZX279133_PPU_META3_USB_MAGIC	0x55538000U
+ #define ZX279133_IDM_TX_META4_USB_DN	0x68000000U
+--- a/drivers/net/ethernet/zte/zx279133-usb.c
++++ b/drivers/net/ethernet/zte/zx279133-usb.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * ZTE ZX279133 USB WAN NPU hardware flow offload & SMAC0/PHY10 SQM shaper
+- * loopback adapter (D-22 @ PC 11136..11163 + Disp 5317, dedicated vport 47 / SSCH Port 0).
++ * loopback adapter (zfp-usb @ PC 11136..11163 + Disp 5317, dedicated vport 47 / SSCH Port 0).
+  */
+ 
+ #include <linux/debugfs.h>
+@@ -100,6 +100,27 @@
+  * Check DT ge-ports / sg351-ge-ports for an enabled port@0 (reg = <0>), which
+  * maps to SMAC0 / HW Port 1 / internal GE PHY 10 in zx279133-ge.c.
+  */
++static bool zx279133_usb_dt_has_host(void)
++{
++	static const char * const usb_compats[] = {
++		"generic-xhci",
++		"xhci-platform",
++		"snps,dwc3",
++	};
++	struct device_node *np;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(usb_compats); i++) {
++		for_each_compatible_node(np, NULL, usb_compats[i]) {
++			if (of_device_is_available(np)) {
++				of_node_put(np);
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
+ static bool zx279133_usb_dt_uses_smac0(const struct zx279133_eth *eth)
+ {
+ 	struct device_node *ge_np, *child;
+@@ -138,7 +159,7 @@
+ 	if (!eth || !eth->multi_port_mode || eth->is_zx279132 ||
+ 	    eth->primary_hw_port == 1U)
+ 		return false;
+-	if (zx279133_usb_dt_uses_smac0(eth))
++	if (!zx279133_usb_dt_has_host() || zx279133_usb_dt_uses_smac0(eth))
+ 		return false;
+ 	for (port = 0; port < ARRAY_SIZE(eth->phys_ports); port++) {
+ 		if (READ_ONCE(eth->phys_ports[port].ndev) &&
+--- a/drivers/net/ethernet/zte/zx279133-wifi.h
++++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -123,6 +123,7 @@
+ 	bool isolate;
+ 	bool hairpin_cpu;
+ 	bool mc2uc;
++	bool is_mesh_backhaul;
+ 	bool gro_disabled;
+ 	netdev_features_t gro_lro_saved;
+ 	u8 bssid[ETH_ALEN];
+@@ -163,6 +164,8 @@
+ void zx279133_wifi_note_tun_xmit(struct zx279133_eth *eth, u8 vport,
+ 				 unsigned int len);
+ void zx279133_wifi_notify_woe_mode(bool woe_hw_active);
++u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
++				 bool all_backhaul);
+ void zx279133_wifi_sync_rls_irq(void);
+ void __iomem *zx279133_wifi_get_nppt_base(void);
+ bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
+--- a/drivers/net/ethernet/zte/zx279133-wifi.c
++++ b/drivers/net/ethernet/zte/zx279133-wifi.c
+@@ -114,7 +114,7 @@
+ {
+ 	u32 flags = 0;
+ 
+-	if (READ_ONCE(s->isolate))
++	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
+ 		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
+ 	if (READ_ONCE(s->hairpin_cpu))
+ 		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
+@@ -222,6 +222,10 @@
+ 		u8 b = 0U;
+ 
+ #if IS_ENABLED(CONFIG_CFG80211)
++		/* Keep 802.11s MESH_POINT (mesh0) under SW bridge STP/HWMP control */
++		if (dev->ieee80211_ptr &&
++		    dev->ieee80211_ptr->iftype == NL80211_IFTYPE_MESH_POINT)
++			return false;
+ 		if (dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
+ 			struct wiphy *wiphy = dev->ieee80211_ptr->wiphy;
+ 
+@@ -1261,6 +1265,15 @@
+ 		slot->vport = (u8)(ZX279133_WIFI_VPORT_BASE +
+ 				   (slot - &eth->wifi_slots[0]));
+ 		slot->band_idx = band_idx;
++	{
++		bool mesh_bh = !strncmp(dev->name, "wds", 3);
++#if IS_ENABLED(CONFIG_CFG80211)
++		if (dev->ieee80211_ptr &&
++		    dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP_VLAN)
++			mesh_bh = true;
++#endif
++		WRITE_ONCE(slot->is_mesh_backhaul, mesh_bh);
++	}
+ 		slot->bss_idx = bss_idx;
+ 		slot->explicit_reg = explicit_reg;
+ 		slot->ifindex = dev->ifindex;
+@@ -2822,7 +2835,7 @@
+ 		seq_printf(s,
+ 			   "soc=%s mode=%s d15=%u d16=%u d17=%u d21=%u wmm_qos=%u woe_present=%u woe_enabled=%u static_key=%u red_relaxed=%u reorder=%u(active=%u,dual=%u/cap=%u,en=%#x,tu=%#x,age=%#x/%#x,bar=%lld/%lld) stas=%u(zcam=%u,mul=%u) trap62=%lld(p49=%lld,p51=%lld,r14=%lld,last_reason=0x%02x,port=%u) trap63=%lld trap_short=%lld trap_lp13b=%lld q16_23=%lld(irqs=%lld) trap64_tx=%lld rls_recycled=%lld roam_stale_del_ignored=%lld tun_xmit=%lld(%lldB) fakeip_bypass=%lld\n",
+ 			   eth->is_zx279132 ? "zx279132" : "zx279133",
+-			   zte_woe_any_enabled() ? "woe-hw-d16" : (READ_ONCE(wifi_d15_en) ? "idm-direct-d15" : "linux-sw-only"),
++			   zte_woe_any_enabled() ? "zfp-woe-mtk" : (READ_ONCE(wifi_d15_en) ? "zfp-wifi" : "linux-sw-only"),
+ 			   eth->ppu_wifi_d15_loaded ? 1U : 0U,
+ 			   eth->ppu_wifi_d16_loaded ? 1U : 0U,
+ 			   eth->ppu_wifi_d17_loaded ? 1U : 0U,
+@@ -2875,7 +2888,7 @@
+ 
+ 		if (!sl->used || sl->is_usb)
+ 			continue;
+-		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
++		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
+ 			   sl->vport, sl->ifname,
+ 			   sl->band_idx ? "5g/6g" : "2.4g",
+ 			   sl->is_wan ? "WAN" : "LAN",
+@@ -2883,6 +2896,7 @@
+ 			   READ_ONCE(sl->isolate) ? 'I' : '-',
+ 			   READ_ONCE(sl->hairpin_cpu) ? 'H' : '-',
+ 			   READ_ONCE(sl->mc2uc) ? 'M' : '-',
++			   READ_ONCE(sl->is_mesh_backhaul) ? 'B' : '-',
+ 			   sl->bssid,
+ 			   (long long)atomic64_read(&sl->up_ppu_packets),
+ 			   (long long)atomic64_read(&sl->up_ppu_bytes),
+@@ -3005,6 +3019,37 @@
+ #endif
+ }
+ 
++
++u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
++				 bool all_backhaul)
++{
++	unsigned long flags;
++	unsigned int i;
++	u32 flushed = 0;
++
++	if (!eth)
++		return 0;
++
++	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
++	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
++		struct zx279133_wifi_sta_entry *sta = &eth->wifi_stas[i];
++
++		if (!sta->valid && !sta->hw_programmed)
++			continue;
++		if (!all_backhaul && (!mac || !ether_addr_equal(sta->mac, mac)))
++			continue;
++		sta->valid = false;
++		sta->dirty = true;
++		flushed++;
++	}
++	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
++
++	if (flushed)
++		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
++	return flushed;
++}
++EXPORT_SYMBOL_GPL(zx279133_wifi_roam_flush_mac);
++
+ int zx279133_wifi_init(struct zx279133_eth *eth)
+ {
+ 	unsigned int i;
+--- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1752,7 +1752,7 @@
+ 	sta->logical_ssid = logical_ssid;
+ 	sta->peer = *peer;
+ 
+-	/* SDT 0x6b (4-word ZCAM): D-18b REO8 -> {group * 8, logical_ssid} */
++	/* SDT 0x6b (4-word ZCAM): zfp-woe-qca REO8 -> {group * 8, logical_ssid} */
+ 	put_unaligned_le32(((u32)peer->vdev_id << 14) | peer->peer_id, v2_key);
+ 	put_unaligned_le16(group * 8, v2_rsp + 4);
+ 	v2_rsp[6] = logical_ssid;
+@@ -1765,7 +1765,7 @@
+ 		return ret;
+ 
+ 	/*
+-	 * SDT 0x6e (8-word ZCAM): mcode_intel.bin PC 4748/4881 + D-18a PC 7583:
++	 * SDT 0x6e (8-word ZCAM): mcode_intel.bin PC 4748/4881 + zfp-woe-qca TX:
+ 	 *  - r44 (mac_rsp[12..15] LE): wcid/peer_id[18:8] | vport[7:2]
+ 	 *  - r45 (mac_rsp[8..11]  LE): tid_addr[31:16] | peer_id[15:0]
+ 	 */
+@@ -2330,8 +2330,8 @@
+ 
+ /*
+  * Unified zte_woe_ops backend callbacks bridging QCN9224 into Slot B's
+- * fnoffload.ko, zx279133-host.c (D-21 SDT 9 L2 bridge + SMAC Host),
+- * D-17a (per-VAP isolate/hairpin), and D-17b (SQM->WMM DSCP).
++ * fnoffload.ko, zx279133-host.c (zfp-l2b-wifi SDT 9 L2 bridge + SMAC Host),
++ * zfp-wmm (per-VAP isolate/hairpin & SQM->WMM DSCP).
+  */
+ static bool zx279133_qca_backend_available(struct zx279133_eth *eth)
+ {
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -1890,7 +1890,10 @@
+ 			uc_info = pinfo;
+ 			continue;
+ 		}
+-		if (br_port_flag_is_set(sl, BR_ISOLATED))
++		if (br_port_flag_is_set(sl, BR_ISOLATED) ||
++		    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
++			continue;
++		if (br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 			continue;
+ 		if (!is_vlan_dev(sl)) {
+ 			u8 wifi_vp = 0;
+@@ -2198,7 +2201,8 @@
+ 				uc_info = pinfo;
+ 				continue;
+ 			}
+-			if (br_port_flag_is_set(sl, BR_ISOLATED))
++			if (br_port_flag_is_set(sl, BR_ISOLATED) ||
++			    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 				continue;
+ 			if (!is_vlan_dev(sl) && netif_running(sl) &&
+ 			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
+@@ -2451,7 +2455,8 @@
+ 
+ 		if (netdev_master_upper_dev_get_rcu(sl) != br ||
+ 		    !netif_running(sl) ||
+-		    br_port_flag_is_set(sl, BR_ISOLATED))
++		    br_port_flag_is_set(sl, BR_ISOLATED) ||
++		    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 			continue;
+ 		if (pon_ndev &&
+ 		    (sl == pon_ndev ||
+@@ -2518,7 +2523,8 @@
+ 			     (is_vlan_dev(sl) &&
+ 			      vlan_dev_real_dev(sl) == pon_ndev)))
+ 				continue;
+-			if (br_port_flag_is_set(sl, BR_ISOLATED))
++			if (br_port_flag_is_set(sl, BR_ISOLATED) ||
++			    br_port_get_stp_state_rcu(sl) != BR_STATE_FORWARDING)
+ 				continue;
+ 
+ 			flags = vinfo.flags &
+@@ -4652,3 +4658,32 @@
+ 	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_seddr_port_hits);
++
++int zte_nppt_mesh_roam_flush(struct zte_nppt *np,
++			     struct zte_npu_mesh_roam_req *req)
++{
++	struct zx279133_eth *eth;
++	bool all_bh;
++	u32 fdb_cnt = 0;
++
++	if (!np || !req)
++		return -EINVAL;
++	all_bh = !!(req->flags & ZTE_NPU_MESH_ROAM_F_ALL_BACKHAUL);
++	if (!all_bh && !is_valid_ether_addr(req->sta_mac))
++		return -EINVAL;
++
++	mutex_lock(&np->access);
++	eth = np->eth;
++	if (!eth) {
++		mutex_unlock(&np->access);
++		return -ENODEV;
++	}
++	if (np->hosts)
++		fdb_cnt += zx279133_hosts_flush_roam_mac(
++			np->hosts, req->sta_mac, req->vid, all_bh);
++	fdb_cnt += zx279133_wifi_roam_flush_mac(eth, req->sta_mac, all_bh);
++	mutex_unlock(&np->access);
++	req->flushed_fdb = fdb_cnt;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(zte_nppt_mesh_roam_flush);
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -29,6 +29,7 @@
+ 
+ #include <net/dsa.h>
+ #include <net/flow_offload.h>
++#include <net/addrconf.h>
+ #include <net/ip_tunnels.h>
+ #include <net/ipv6.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -87,9 +88,11 @@
+ static bool tun_4in6_offload = true;
+ module_param(tun_4in6_offload, bool, 0644);
+ MODULE_PARM_DESC(tun_4in6_offload, "Admit IPv4-in-IPv6 (DS-Lite/IPIP6/MAP-E) hardware offload rules");
+-static bool experimental_4in6_pppoe;
+-module_param(experimental_4in6_pppoe, bool, 0644);
+-MODULE_PARM_DESC(experimental_4in6_pppoe, "Allow stacked PPPoE + 4in6 hardware offload rules");
++static bool tun_4in6_pppoe = true;
++module_param(tun_4in6_pppoe, bool, 0644);
++MODULE_PARM_DESC(tun_4in6_pppoe, "Admit stacked PPPoE + 4in6 hardware offload rules (default: Y)");
++module_param_named(experimental_4in6_pppoe, tun_4in6_pppoe, bool, 0644);
++MODULE_PARM_DESC(experimental_4in6_pppoe, "Compatibility alias for tun_4in6_pppoe");
+ static bool multi_port_queues;
+ module_param(multi_port_queues, bool, 0644);
+ MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
+@@ -356,6 +359,9 @@
+ 	__be32 dead_v4[8];
+ 	u8 dead_v4_count;
+ 	bool dead_v4_overflow;
++	struct in6_addr dead_v6[16];
++	u8 dead_v6_count;
++	bool dead_v6_overflow;
+ };
+ 
+ static DEFINE_MUTEX(zx279133_offload_instances_lock);
+@@ -2213,7 +2219,7 @@
+ 	 */
+ 	if ((entry->lan_routed && spec.pppoe_sid) ||
+ 	    (spec.tun_4in6 && spec.pppoe_sid &&
+-	     !READ_ONCE(experimental_4in6_pppoe))) {
++	     !READ_ONCE(tun_4in6_pppoe))) {
+ 		if (spec.tun_4in6)
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "stacked PPPoE + 4in6 offload is disabled");
+@@ -2304,7 +2310,7 @@
+ 		}
+ 		pppoe = peer->pppoe;
+ 		if (pppoe && spec.tun_4in6 &&
+-		    !READ_ONCE(experimental_4in6_pppoe)) {
++		    !READ_ONCE(tun_4in6_pppoe)) {
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 				"stacked PPPoE + 4in6 offload is disabled");
+ 			ret = -EOPNOTSUPP;
+@@ -3184,10 +3190,12 @@
+ 	struct zx279133_flow_offload *offload =
+ 		container_of(work, struct zx279133_flow_offload, addr_work.work);
+ 	__be32 dead[ARRAY_SIZE(offload->dead_v4)];
++	struct in6_addr dead6[ARRAY_SIZE(offload->dead_v6)];
++	u32 dead6_enc[ARRAY_SIZE(offload->dead_v6)][4];
+ 	struct zx279133_flow_entry *entry;
+ 	unsigned long index;
+-	bool overflow, retired = false;
+-	u8 dead_cnt;
++	bool overflow, overflow6, retired = false;
++	u8 dead_cnt, dead6_cnt, j;
+ 	int ret;
+ 
+ 	if (READ_ONCE(offload->detached))
+@@ -3214,17 +3222,54 @@
+ 		memcpy(dead, offload->dead_v4, dead_cnt * sizeof(dead[0]));
+ 	offload->dead_v4_count = 0;
+ 	offload->dead_v4_overflow = false;
++	dead6_cnt = offload->dead_v6_count;
++	overflow6 = offload->dead_v6_overflow;
++	if (dead6_cnt)
++		memcpy(dead6, offload->dead_v6, dead6_cnt * sizeof(dead6[0]));
++	offload->dead_v6_count = 0;
++	offload->dead_v6_overflow = false;
+ 	spin_unlock_bh(&offload->addr_lock);
++	for (j = 0; j < dead6_cnt; j++)
++		zx279133_encode_ipv6_words(&dead6[j], dead6_enc[j]);
+ 
+ 	mutex_lock(&offload->lock);
+ 	xa_for_each(&offload->flows, index, entry) {
+ 		bool match = false;
+ 		u8 k;
+ 
+-		if (entry->retired || entry->refused || entry->spec.ipv6)
++		if (entry->retired || entry->refused)
+ 			continue;
+ 
+-		for (k = 0; k < dead_cnt; k++) {
++		if (entry->spec.ipv6) {
++			if (overflow6)
++				match = true;
++			for (k = 0; !match && k < dead6_cnt; k++) {
++				if (ipv6_addr_equal(&entry->spec.data.src_v6, &dead6[k]) ||
++				    ipv6_addr_equal(&entry->spec.data.dst_v6, &dead6[k]) ||
++				    ipv6_addr_equal(&entry->spec.xlate_src_v6, &dead6[k]) ||
++				    ipv6_addr_equal(&entry->spec.xlate_dst_v6, &dead6[k]))
++					match = true;
++			}
++			if (!match)
++				continue;
++			if (!zx279133_flow_entry_remove(offload, entry, index, NULL, true))
++				retired = true;
++			continue;
++		}
++
++		if (entry->spec.tun_4in6) {
++			if (overflow6)
++				match = true;
++			for (k = 0; !match && k < dead6_cnt; k++) {
++				if (!memcmp(entry->spec.tun_sipv6, dead6_enc[k],
++					    sizeof(dead6_enc[k])) ||
++				    !memcmp(entry->spec.tun_dipv6, dead6_enc[k],
++					    sizeof(dead6_enc[k])))
++					match = true;
++			}
++		}
++
++		for (k = 0; !match && k < dead_cnt; k++) {
+ 			if (entry->spec.data.tuple.src_addr == dead[k] ||
+ 			    entry->spec.data.tuple.dst_addr == dead[k] ||
+ 			    entry->spec.xlate.src_addr == dead[k] ||
+@@ -3303,6 +3348,54 @@
+ static struct notifier_block zx279133_offload_inetaddr_nb = {
+ 	.notifier_call = zx279133_offload_inetaddr_event,
+ };
++
++#if IS_ENABLED(CONFIG_IPV6)
++static int zx279133_offload_inet6addr_event(struct notifier_block *nb,
++					    unsigned long event, void *ptr)
++{
++	struct inet6_ifaddr *ifa6 = ptr;
++	struct zx279133_flow_offload *offload;
++
++	if (!ifa6 || (event != NETDEV_DOWN && event != NETDEV_UP))
++		return NOTIFY_DONE;
++
++	mutex_lock(&zx279133_offload_instances_lock);
++	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
++		if (READ_ONCE(offload->detached))
++			continue;
++		if (event == NETDEV_DOWN && !ipv6_addr_any(&ifa6->addr)) {
++			u8 k;
++			bool seen = false;
++
++			spin_lock_bh(&offload->addr_lock);
++			for (k = 0; k < offload->dead_v6_count; k++) {
++				if (ipv6_addr_equal(&offload->dead_v6[k],
++						    &ifa6->addr)) {
++					seen = true;
++					break;
++				}
++			}
++			if (!seen) {
++				if (offload->dead_v6_count <
++				    ARRAY_SIZE(offload->dead_v6))
++					offload->dead_v6[offload->dead_v6_count++] =
++						ifa6->addr;
++				else
++					offload->dead_v6_overflow = true;
++			}
++			spin_unlock_bh(&offload->addr_lock);
++		}
++		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
++	}
++	mutex_unlock(&zx279133_offload_instances_lock);
++	schedule_work(&zx279133_ft_resync_work);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block zx279133_offload_inet6addr_nb = {
++	.notifier_call = zx279133_offload_inet6addr_event,
++};
++#endif
+ 
+ static struct zte_nppt *zx279133_sqm_active_np;
+ 
+@@ -3770,7 +3863,7 @@
+ 				qst->flags |= ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED;
+ 			if (READ_ONCE(experimental_nat66))
+ 				qst->flags |= ZTE_NPU_QOS_F_NAT66_ENABLED;
+-			if (READ_ONCE(experimental_4in6_pppoe))
++			if (READ_ONCE(tun_4in6_pppoe))
+ 				qst->flags |= ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED;
+ 			if (copy_to_user(uarg, qst, sizeof(*qst)))
+ 				ret = -EFAULT;
+@@ -3815,7 +3908,7 @@
+ 					   !!(qreq.flags_val &
+ 					      ZTE_NPU_QOS_F_NAT66_ENABLED));
+ 			if (qreq.flags_mask & ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED)
+-				WRITE_ONCE(experimental_4in6_pppoe,
++				WRITE_ONCE(tun_4in6_pppoe,
+ 					   !!(qreq.flags_val &
+ 					      ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED));
+ 		}
+@@ -4210,6 +4303,51 @@
+ 		kfree(treq);
+ 		break;
+ 	}
++	case ZTE_NPU_CTL_IOC_MESH_ROAM: {
++		struct zte_npu_mesh_roam_req mreq;
++		struct zx279133_flow_entry *entry;
++		unsigned long index;
++		u32 flow_flushed = 0;
++		bool all_bh;
++
++		if (!capable(CAP_NET_ADMIN)) {
++			ret = -EPERM;
++			break;
++		}
++		if (READ_ONCE(o->detached)) {
++			ret = -ENODEV;
++			break;
++		}
++		if (copy_from_user(&mreq, uarg, sizeof(mreq))) {
++			ret = -EFAULT;
++			break;
++		}
++		all_bh = !!(mreq.flags & ZTE_NPU_MESH_ROAM_F_ALL_BACKHAUL);
++		ret = zte_nppt_mesh_roam_flush(o->np, &mreq);
++		if (ret)
++			break;
++		if (!zte_nppt_begin(o->np)) {
++			mutex_lock(&o->lock);
++			xa_for_each(&o->flows, index, entry) {
++				if (entry->retired || entry->refused)
++					continue;
++				if (!all_bh &&
++				    !ether_addr_equal(entry->spec.data.eth.h_dest,
++						      mreq.sta_mac))
++					continue;
++				if (!zx279133_flow_entry_remove(o, entry, index,
++								NULL, true))
++					flow_flushed++;
++			}
++			mutex_unlock(&o->lock);
++			zte_nppt_end(o->np);
++		}
++		mreq.flushed_flows = flow_flushed;
++		schedule_work(&zx279133_ft_resync_work);
++		if (copy_to_user(uarg, &mreq, sizeof(mreq)))
++			ret = -EFAULT;
++		break;
++	}
+ 	default:
+ 		ret = -ENOTTY;
+ 		break;
+@@ -4239,16 +4377,29 @@
+ 	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 	if (ret)
+ 		return ret;
++#if IS_ENABLED(CONFIG_IPV6)
++	ret = register_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
++	if (ret) {
++		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++		return ret;
++	}
++#endif
+ 	ret = misc_register(&zx279133_ctl_misc);
+ 	if (ret) {
+-		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++		#if IS_ENABLED(CONFIG_IPV6)
++	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
++#endif
++	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 		return ret;
+ 	}
+ 	ret = flow_indr_dev_register(zx279133_offload_indr_setup_cb,
+ 				     &zx279133_indr_cookie);
+ 	if (ret) {
+ 		misc_deregister(&zx279133_ctl_misc);
+-		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++		#if IS_ENABLED(CONFIG_IPV6)
++	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
++#endif
++	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 		return ret;
+ 	}
+ 	ret = zte_nppt_register_client(&zx279133_offload_ops);
+@@ -4257,7 +4408,10 @@
+ 					 &zx279133_indr_cookie,
+ 					 zx279133_flow_block_release);
+ 		misc_deregister(&zx279133_ctl_misc);
+-		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
++		#if IS_ENABLED(CONFIG_IPV6)
++	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
++#endif
++	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 	}
+ 	return ret;
+ }
+@@ -4268,6 +4422,9 @@
+ 				 &zx279133_indr_cookie,
+ 				 zx279133_flow_block_release);
+ 	misc_deregister(&zx279133_ctl_misc);
++	#if IS_ENABLED(CONFIG_IPV6)
++	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
++#endif
+ 	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+ 	zte_nppt_unregister_client(&zx279133_offload_ops);
+ 	cancel_work_sync(&zx279133_ft_resync_work);
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -3489,7 +3489,7 @@
+ 	return zx279133_spa_indirect_write(eth, 1, 0, start);
+ }
+ 
+-int zx279133_sg351_ports_bringup(struct zx279133_eth *eth)
++int zx279133_direct_ports_bringup(struct zx279133_eth *eth)
+ {
+ 	u8 active_wan;
+ 	u8 p;
+@@ -4491,59 +4491,81 @@
+ #define ZX279133_PPU_IDLE_INSN		0x0018000000000040ULL
+ #define ZX279133_PPU_OEM_TAIL_START	12208U
+ 
+-/* Compile-time v2.0 4-zone PPU slot alignment, overlay & non-overlap locks */
+-static_assert((ZX279133_PPU_ESP_D10_PC % 4U) == 0U &&
+-	      ZX279133_PPU_ESP_D10_PC == ZX279133_PPU_ZONE_G_START);
+-static_assert(ZX279133_PPU_ESP_D10_PC + ZX279133_PPU_ESP_D10_WORDS ==
+-	      ZX279133_PPU_SG351_PPPOE_PROTO_PC);
+-static_assert(ZX279133_PPU_SG351_PPPOE_PROTO_PC +
+-	      ZX279133_PPU_SG351_PPPOE_PROTO_WORDS ==
+-	      ZX279133_PPU_SG351_PPPOE_MAIN_PC);
+-static_assert(ZX279133_PPU_SG351_PPPOE_MAIN_PC +
+-	      ZX279133_PPU_SG351_PPPOE_MAIN_WORDS ==
+-	      ZX279133_PPU_DISP_1936_PC);
+-static_assert(ZX279133_PPU_DISP_1936_PC + ZX279133_PPU_DISP_1936_WORDS ==
+-	      ZX279133_PPU_COMP_D20_CORE_PC);
+-static_assert(ZX279133_PPU_COMP_D20_CORE_PC +
+-	      ZX279133_PPU_COMP_D20_CORE_WORDS ==
+-	      ZX279133_PPU_COMP_D20_STUB_C_PC);
+-static_assert(ZX279133_PPU_COMP_D20_STUB_C_PC +
+-	      ZX279133_PPU_COMP_D20_STUB_C_WORDS ==
+-	      ZX279133_PPU_L2BR_D13_PC);
+-static_assert(ZX279133_PPU_L2BR_D13_PC + ZX279133_PPU_L2BR_D13_WORDS ==
+-	      ZX279133_PPU_L2BR_D13_EXT_PC);
+-static_assert(ZX279133_PPU_L2BR_D13_EXT_PC + ZX279133_PPU_L2BR_D13_EXT_WORDS ==
+-	      ZX279133_PPU_L2BR_D13U_IN_PC);
+-static_assert(ZX279133_PPU_L2BR_D13U_IN_PC + ZX279133_PPU_L2BR_D13U_IN_WORDS ==
+-	      ZX279133_PPU_WOE_LOW_OVERLAY_PC);
+-static_assert(ZX279133_PPU_WIFI_D16A_LOW_PC == ZX279133_PPU_WOE_LOW_OVERLAY_PC &&
+-	      ZX279133_PPU_WIFI_D18B_LOW_PC == ZX279133_PPU_WOE_LOW_OVERLAY_PC);
+-static_assert((ZX279133_PPU_WIFI_D16A_LOW_WORDS % 4U) == 0U &&
+-	      (ZX279132_PPU_WIFI_D16A_LOW_WORDS % 4U) == 0U &&
+-	      ZX279132_PPU_WIFI_D16A_LOW_WORDS <= ZX279133_PPU_WIFI_D16A_LOW_WORDS);
+-static_assert(ZX279133_PPU_WIFI_D16A_LOW_PC + ZX279133_PPU_WIFI_D16A_LOW_WORDS ==
+-	      ZX279133_PPU_WIFI_D16B_LOW_PC);
+-static_assert(ZX279133_PPU_WIFI_D16B_LOW_PC + ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS ==
+-	      ZX279133_PPU_WIFI_D16B_CBR_LOW_PC &&
+-	      ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS +
+-	      ZX279133_PPU_WIFI_D16B_CBR_LOW_WORDS ==
+-	      ZX279133_PPU_WIFI_D16B_LOW_WORDS);
+-static_assert(ZX279133_PPU_WIFI_D16B_LOW_PC + ZX279133_PPU_WIFI_D16B_LOW_WORDS ==
+-	      ZX279133_PPU_GOLDEN_RESERVE_PC &&
+-	      ZX279133_PPU_WOE_LOW_OVERLAY_PC + ZX279133_PPU_WOE_LOW_OVERLAY_WORDS ==
+-	      ZX279133_PPU_GOLDEN_RESERVE_PC);
+-static_assert((ZX279133_PPU_WIFI_D18B_LOW_WORDS % 4U) == 0U &&
+-	      ZX279133_PPU_WIFI_D18B_LOW_PC + ZX279133_PPU_WIFI_D18B_LOW_WORDS <=
+-	      ZX279133_PPU_GOLDEN_RESERVE_PC);
+-static_assert(ZX279133_PPU_GOLDEN_RESERVE_PC < ZX279133_PPU_CBR_TARGET_LIMIT);
+-static_assert(ZX279133_PPU_RX_HASH0_PC == ZX279133_PPU_ZONE_E1_START &&
+-	      ZX279133_PPU_RX_HASH0_PC + ZX279133_PPU_RX_HASH0_WORDS ==
+-	      ZX279133_PPU_RX_HASH1_PC &&
+-	      ZX279133_PPU_RX_HASH1_PC + ZX279133_PPU_RX_HASH1_WORDS ==
+-	      ZX279133_PPU_RX_HASH2_PC &&
+-	      ZX279133_PPU_RX_HASH2_PC + ZX279133_PPU_RX_HASH2_WORDS ==
+-	      ZX279133_PPU_SG351_V4_PREP_PC);
+-static_assert(ZX279133_PPU_SG351_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
++#define ZFP_LD_PKT32_L3_INSN(dst_spr, byte_off) \
++	(0x0700000000000523ULL | ((u64)((dst_spr) & 0x1fU) << 42) | \
++	 ((u64)(0x2800U | (((u32)(byte_off) << 1) & 0x7ffU)) << 16))
++#define ZFP_XOR32_R2_R16_INSN		0x06208010100003ffULL
++#define ZFP_CBR_INSN(target_pc, src, lsb, width, imm16, cmp_op) \
++	(0x0290000000000000ULL | (((u64)((target_pc) >> 6) & 0x7fULL) << 41) | \
++	 ((u64)((src) & 0x3fU) << 35) | ((u64)((lsb) & 0x1fU) << 30) | \
++	 (((u64)((imm16) >> 5) & 0x7ffULL) << 19) | \
++	 (((u64)(target_pc) & 0x3fULL) << 13) | (((u64)(cmp_op) & 7ULL) << 10) | \
++	 (((u64)(imm16) & 0x1fULL) << 5) | ((u64)(((width) - 1U) & 0x1fU)))
++#define ZFP_CBR_CMP_INSN(target_pc, src, lsb, width, imm16, cmp_op) \
++	(0x0008000000000000ULL | ZFP_CBR_INSN(target_pc, src, lsb, width, imm16, cmp_op))
++#define ZFP_MOVI_INSN(dst, dst_bit, width, imm16) \
++	(0x0100000000000520ULL | ((u64)((dst) & 0x1fU) << 46) | \
++	 ((u64)((dst_bit) & 0x1fU) << 41) | \
++	 ((u64)((imm16) & (((width) >= 16U) ? 0xffffU : ((1U << (width)) - 1U))) << 25) | \
++	 ((u64)(((width) - 1U) & 0x1fU)))
++
++static int zx279133_ppu_scrub_idle_range(struct zx279133_eth *eth,
++					 u32 start_pc, u32 words)
++{
++	static const u64 idle_blk[4] = {
++		ZX279133_PPU_IDLE_INSN,
++		ZX279133_PPU_IDLE_INSN,
++		ZX279133_PPU_IDLE_INSN,
++		ZX279133_PPU_IDLE_INSN,
++	};
++	u32 i;
++	int ret;
++
++	if (WARN_ON_ONCE((start_pc & 3U) || (words & 3U)))
++		return -EINVAL;
++	for (i = 0; i < words; i += 4U) {
++		ret = zx279133_ppu_hash_write(eth, (u16)(start_pc + i), idle_blk);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++/* Compile-time v3.0 4-zone ZFP PPU slot alignment, overlay & non-overlap locks */
++static_assert((ZFP_ESP_PC % 4U) == 0U && ZFP_ESP_PC == ZFP_ZONE_G_START);
++static_assert(ZFP_ESP_PC + ZFP_ESP_WORDS == ZFP_PPPOE_PROTO_PC);
++static_assert(ZFP_PPPOE_PROTO_PC + ZFP_PPPOE_PROTO_WORDS == ZFP_PPPOE_MAIN_PC);
++static_assert(ZFP_PPPOE_MAIN_PC + ZFP_PPPOE_MAIN_WORDS == ZFP_DISP_1936_PC);
++static_assert(ZFP_DISP_1936_PC + ZFP_DISP_1936_WORDS == ZFP_X2G5_CORE_PC);
++static_assert(ZFP_X2G5_CORE_PC + ZFP_X2G5_CORE_WORDS == ZFP_X2G5_STUB_C_PC);
++static_assert(ZFP_X2G5_STUB_C_PC + ZFP_X2G5_STUB_C_WORDS == ZFP_L2B_PC);
++static_assert(ZFP_L2B_PC + ZFP_L2B_WORDS == ZFP_L2B_EXT_PC);
++static_assert(ZFP_L2B_EXT_PC + ZFP_L2B_EXT_WORDS == ZFP_L2B_EPON_IN_PC);
++static_assert(ZFP_L2B_EPON_IN_PC + ZFP_L2B_EPON_IN_WORDS == ZFP_WOE_LOW_OVERLAY_PC);
++static_assert(ZFP_WOE_MTK_TX_LOW_PC == ZFP_WOE_LOW_OVERLAY_PC &&
++	      ZFP_WOE_QCA_RX_LOW_PC == ZFP_WOE_LOW_OVERLAY_PC);
++static_assert((ZFP_WOE_MTK_TX_LOW_WORDS % 4U) == 0U &&
++	      (ZFP_WOE_MTK_TX_LOW_132_WORDS % 4U) == 0U &&
++	      ZFP_WOE_MTK_TX_LOW_132_WORDS <= ZFP_WOE_MTK_TX_LOW_WORDS);
++static_assert(ZFP_WOE_MTK_TX_LOW_PC + ZFP_WOE_MTK_TX_LOW_WORDS == ZFP_WOE_MTK_RX_LOW_PC);
++static_assert(ZFP_WOE_MTK_RX_LOW_PC + ZFP_WOE_MTK_RX_UC_LOW_WORDS ==
++	      ZFP_WOE_MTK_RX_CBR_LOW_PC &&
++	      ZFP_WOE_MTK_RX_UC_LOW_WORDS + ZFP_WOE_MTK_RX_CBR_LOW_WORDS ==
++	      ZFP_WOE_MTK_RX_LOW_WORDS);
++static_assert(ZFP_WOE_MTK_RX_LOW_PC + ZFP_WOE_MTK_RX_LOW_WORDS == ZFP_TNL_DISP_PC &&
++	      ZFP_WOE_LOW_OVERLAY_PC + ZFP_WOE_LOW_OVERLAY_WORDS == ZFP_TNL_DISP_PC);
++static_assert((ZFP_WOE_QCA_RX_LOW_WORDS % 4U) == 0U &&
++	      ZFP_WOE_QCA_RX_LOW_PC + ZFP_WOE_QCA_RX_LOW_WORDS <= ZFP_TNL_DISP_PC);
++static_assert((ZFP_TNL_DISP_PC % 4U) == 0U &&
++	      ZFP_TNL_DISP_PC + ZFP_TNL_DISP_WORDS == ZFP_TNL_RSS_DISP_PC &&
++	      (ZFP_TNL_RSS_DISP_PC % 4U) == 0U &&
++	      ZFP_TNL_RSS_DISP_PC + ZFP_TNL_RSS_DISP_WORDS == ZFP_GOLDEN_RESERVE_PC &&
++	      ZFP_GOLDEN_RESERVE_PC < ZFP_CBR_TARGET_LIMIT);
++static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
++	      ZFP_RSS0_PC + ZFP_RSS0_WORDS == ZFP_RSS1_PC &&
++	      ZFP_RSS1_PC + ZFP_RSS1_WORDS == ZFP_RSS2_PC &&
++	      ZFP_RSS2_PC + ZFP_RSS2_WORDS == ZFP_ONU_V4_PREP_PC);
++static_assert(ZFP_ONU_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
+ 	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
+ 	      ZX279132_PPU_PROLOG_SUB_PC &&
+ 	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
+@@ -4551,54 +4573,42 @@
+ 	      (ZX279132_PPU_PROLOG_SUB_PC % 4U) == 0U &&
+ 	      (ZX279132_PPU_PROLOG_STUB_PC % 4U) == 0U &&
+ 	      ZX279132_PPU_PROLOG_STUB_PC +
+-	      4U * ARRAY_SIZE(zx279132_ppu_entry_pcs) <=
+-	      ZX279133_PPU_ZONE_E1_END);
+-static_assert(ZX279133_PPU_SQM_D07_PC == ZX279133_PPU_SQM_PROG_START &&
+-	      ZX279133_PPU_SQM_D07_PC + ZX279133_PPU_SQM_D07_WORDS ==
+-	      ZX279133_PPU_SG351_D14_V2_PC &&
+-	      ZX279133_PPU_SG351_D14_V2_PC + ZX279133_PPU_SG351_D14_V2_WORDS ==
+-	      ZX279133_PPU_WIFI_D15A_PC &&
+-	      ZX279133_PPU_WIFI_D15A_PC + ZX279133_PPU_WIFI_D15A_WORDS ==
+-	      ZX279133_PPU_WIFI_D15B_PC &&
+-	      ZX279133_PPU_WIFI_D15B_PC + ZX279133_PPU_WIFI_D15B_WORDS ==
+-	      ZX279133_PPU_WIFI_D17_PC &&
+-	      ZX279133_PPU_WIFI_D17_PC + ZX279133_PPU_WIFI_D17_WORDS ==
+-	      ZX279133_PPU_WIFI_D16B_PUNT_PC &&
+-	      ZX279133_PPU_WIFI_D16B_PUNT_PC + ZX279133_PPU_WIFI_D16B_PUNT_WORDS ==
+-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC);
+-static_assert(ZX279133_PPU_WIFI_D16A_EXT_PC == ZX279133_PPU_WOE_HIGH_OVERLAY_PC &&
+-	      ZX279133_PPU_WIFI_D18A_PC == ZX279133_PPU_WOE_HIGH_OVERLAY_PC &&
+-	      ZX279133_PPU_WIFI_D16A_EXT_PC + ZX279133_PPU_WIFI_D16A_EXT_WORDS ==
+-	      ZX279133_PPU_WIFI_D16B_EXT_PC &&
+-	      ZX279133_PPU_WIFI_D16A_EXT_PC + ZX279132_PPU_WIFI_D16A_EXT_WORDS ==
+-	      ZX279132_PPU_WIFI_D16B_EXT_PC &&
+-	      ZX279133_PPU_WIFI_D16B_EXT_PC + ZX279133_PPU_WIFI_D16B_EXT_WORDS ==
+-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS &&
+-	      ZX279132_PPU_WIFI_D16B_EXT_PC + ZX279133_PPU_WIFI_D16B_EXT_WORDS <=
+-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS &&
+-	      ZX279133_PPU_WIFI_D18A_PC + ZX279133_PPU_WIFI_D18A_WORDS ==
+-	      ZX279133_PPU_WIFI_D18B_EXT_PC &&
+-	      ZX279133_PPU_WIFI_D18B_EXT_PC + ZX279133_PPU_WIFI_D18B_EXT_WORDS <=
+-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS);
+-static_assert(ZX279133_PPU_WOE_HIGH_OVERLAY_PC +
+-	      ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS ==
+-	      ZX279133_PPU_L2BR_D21_PC &&
+-	      ZX279133_PPU_L2BR_D21_PC + ZX279133_PPU_L2BR_D21_WORDS ==
+-	      ZX279133_PPU_L2BR_D13U_EG_PC &&
+-	      ZX279133_PPU_L2BR_D13U_EG_PC + ZX279133_PPU_L2BR_D13U_EG_WORDS ==
+-	      ZX279133_PPU_COMP_D19_PC &&
+-	      ZX279133_PPU_COMP_D19_PC + ZX279133_PPU_COMP_EXT_WORDS ==
+-	      ZX279133_PPU_USB_D22_PC &&
+-	      ZX279133_PPU_USB_D22_PC + 12U == ZX279133_PPU_USB_D22C_PC &&
+-	      ZX279133_PPU_USB_D22_PC + ZX279133_PPU_USB_D22_WORDS <=
+-	      ZX279133_PPU_SQM_PROG_END);
+-static_assert(ZX279133_PPU_SQM_PROG_END == ZX279133_PPU_TUN_PROG_START &&
+-	      ZX279133_PPU_TUN_D04_PC == ZX279133_PPU_TUN_PROG_START &&
+-	      ZX279133_PPU_TUN_D04_PC + ZX279133_PPU_TUN_D04_WORDS ==
+-	      ZX279133_PPU_TUN_D12_PC &&
+-	      ZX279133_PPU_TUN_D12_PC + ZX279133_PPU_TUN_D12_WORDS <=
+-	      ZX279133_PPU_TUN_PROG_END &&
+-	      ZX279133_PPU_TUN_PROG_END == ZX279133_PPU_OEM_TAIL_START);
++	      4U * ARRAY_SIZE(zx279132_ppu_entry_pcs) <= ZFP_ZONE_E1_END);
++static_assert(ZFP_SQM_PC == ZFP_ZONE_E2A_START &&
++	      ZFP_SQM_PC + ZFP_SQM_WORDS == ZFP_ACL_PC &&
++	      ZFP_ACL_PC + ZFP_ACL_WORDS == ZFP_WIFI_TX_PC &&
++	      ZFP_WIFI_TX_PC + ZFP_WIFI_TX_WORDS == ZFP_WIFI_RX_PC &&
++	      ZFP_WIFI_RX_PC + ZFP_WIFI_RX_WORDS == ZFP_WMM_PC &&
++	      ZFP_WMM_PC + ZFP_WMM_WORDS == ZFP_WOE_PUNT_PC &&
++	      ZFP_WOE_PUNT_PC + ZFP_WOE_PUNT_WORDS == ZFP_WOE_HIGH_OVERLAY_PC);
++static_assert(ZFP_WOE_MTK_TX_EXT_PC == ZFP_WOE_HIGH_OVERLAY_PC &&
++	      ZFP_WOE_QCA_TX_PC == ZFP_WOE_HIGH_OVERLAY_PC &&
++	      ZFP_WOE_MTK_TX_EXT_PC + ZFP_WOE_MTK_TX_EXT_WORDS == ZFP_WOE_MTK_RX_EXT_PC &&
++	      ZFP_WOE_MTK_TX_EXT_PC + ZFP_WOE_MTK_TX_EXT_132_WORDS == ZFP_WOE_MTK_RX_EXT_132_PC &&
++	      ZFP_WOE_MTK_RX_EXT_PC + ZFP_WOE_MTK_RX_EXT_WORDS ==
++	      ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS &&
++	      ZFP_WOE_MTK_RX_EXT_132_PC + ZFP_WOE_MTK_RX_EXT_WORDS <=
++	      ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS &&
++	      ZFP_WOE_QCA_TX_PC + ZFP_WOE_QCA_TX_WORDS == ZFP_WOE_QCA_RX_EXT_PC &&
++	      ZFP_WOE_QCA_RX_EXT_PC + ZFP_WOE_QCA_RX_EXT_WORDS <=
++	      ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS);
++static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WIFI_PC &&
++	      ZFP_L2B_WIFI_PC + ZFP_L2B_WIFI_WORDS == ZFP_L2B_EPON_EG_PC &&
++	      ZFP_L2B_EPON_EG_PC + ZFP_L2B_EPON_EG_WORDS == ZFP_X2G5_IN_PC &&
++	      ZFP_X2G5_IN_PC + ZFP_X2G5_IN_WORDS == ZFP_USB_PC &&
++	      ZFP_USB_PC + 12U == ZFP_USB_IN_PC &&
++	      ZFP_USB_PC + ZFP_USB_WORDS == ZFP_X2G5_STUB_A_PC &&
++	      ZFP_X2G5_STUB_A_PC + ZFP_X2G5_STUB_A_WORDS == ZFP_X2G5_STUB_B_PC &&
++	      ZFP_X2G5_STUB_B_PC + ZFP_X2G5_STUB_B_WORDS == ZFP_MESH_PC &&
++	      ZFP_MESH_PC + ZFP_MESH_WORDS == ZFP_TNL_RET_PC &&
++	      ZFP_TNL_RET_PC + ZFP_TNL_RET_WORDS == ZFP_TNL_RSS_BODY_PC &&
++	      (ZFP_TNL_RSS_BODY_WORDS % 4U) == 0U &&
++	      ZFP_TNL_RSS_BODY_PC + ZFP_TNL_RSS_BODY_WORDS <= ZFP_ZONE_E2A_END);
++static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
++	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
++	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
++	      ZFP_FRAG_PC + ZFP_FRAG_WORDS <= ZFP_ZONE_E2B_END &&
++	      ZFP_ZONE_E2B_END == ZX279133_PPU_OEM_TAIL_START);
+ 
+ #define ZX279133_PPU_RX_HASH2_TUN_BLK_PC	8776U
+ #define ZX279133_PPU_RX_HASH2_KEEP_BLK_PC	8880U
+@@ -4674,6 +4684,79 @@
+ 	0x0000000000000000ULL, /* 11867: pad */
+ };
+ 
++
++/*
++ * zfp-tnl-rss @ Zone G PC 5724..5747 (24 slots) + Zone E2 PC 11200..11315
++ * (116 slots, 0 CALL / SPR[1] preserved): symmetric inner-IP (SIP ^ DIP)
++ * multi-core RSS hashing for outer protocols 4 (IPIP/4in6), 41 (SIT 6rd/6in6)
++ * and 47 (GREv4/GREv6). Reuses outer protocol already loaded by zfp-esp.
++ */
++#define ZFP_TNL_HASH_PAIR(base_pc, off_a, off_b, fold_pc) \
++	ZFP_LD_PKT32_L3_INSN(2U, (off_a)), \
++	ZFP_LD_PKT32_L3_INSN(16U, (off_b)), \
++	0x0000000000000000ULL, \
++	ZFP_XOR32_R2_R16_INSN, \
++	ZX279133_PPU_JMP_INSN((fold_pc), (base_pc) + 4U)
++
++#define ZFP_TNL_PROTO_BLK(base_pc, v4_a, v4_b, v6_a, v6_b, fold_pc) \
++	ZX279133_PPU_BR_INSN((base_pc) + 6U, (base_pc) + 1U, 0x2860U), \
++	ZFP_TNL_HASH_PAIR((base_pc) + 1U, (v4_a), (v4_b), (fold_pc)), \
++	ZFP_TNL_HASH_PAIR((base_pc) + 6U, (v6_a), (v6_b), (fold_pc))
++
++#define ZFP_TNL_SUB2_PROTO_BLK(base_pc, v4_a, v4_b, v6_a, v6_b) \
++	0x040000f80000069bULL, /* ST_META meta[0x1868] <- SPR[31] */ \
++	0x0000000000000000ULL, /* NOP */ \
++	0x0507c0800000053fULL, /* SPR[31] <- SPR[16] */ \
++	ZFP_TNL_PROTO_BLK((base_pc) + 3U, (v4_a), (v4_b), (v6_a), (v6_b), ZFP_RSS2_PC + 60U)
++
++static const u64 zx279133_zfp_tnl_rss_disp_prog[ZFP_TNL_RSS_DISP_WORDS] = {
++	/* Sub0 @ 5724..5731 (proto in SPR[16][7:0]; miss -> 8456) */
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 4U, 16U, 0U, 8U, 4U, 0U),
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 5U, 16U, 0U, 8U, 41U, 0U),
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 6U, 16U, 0U, 8U, 47U, 0U),
++	ZX279133_PPU_JMP_INSN(ZFP_RSS0_PC + 264U, ZFP_TNL_RSS_DISP_PC + 3U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 0U, ZFP_TNL_RSS_DISP_PC + 4U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 11U, ZFP_TNL_RSS_DISP_PC + 5U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 22U, ZFP_TNL_RSS_DISP_PC + 6U),
++	0x0000000000000000ULL,
++	/* Sub1 @ 5732..5739 (proto in SPR[16][7:0]; miss -> 8730) */
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 12U, 16U, 0U, 8U, 4U, 0U),
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 13U, 16U, 0U, 8U, 41U, 0U),
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 14U, 16U, 0U, 8U, 47U, 0U),
++	ZX279133_PPU_JMP_INSN(ZFP_RSS1_PC + 270U, ZFP_TNL_RSS_DISP_PC + 11U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 36U, ZFP_TNL_RSS_DISP_PC + 12U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 47U, ZFP_TNL_RSS_DISP_PC + 13U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 58U, ZFP_TNL_RSS_DISP_PC + 14U),
++	0x0000000000000000ULL,
++	/* Sub2 @ 5740..5747 (proto in SPR[2][7:0], SPR[16] LIVE; miss -> ZFP_FRAG_PC) */
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 20U, 2U, 0U, 8U, 4U, 0U),
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 21U, 2U, 0U, 8U, 41U, 0U),
++	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 22U, 2U, 0U, 8U, 47U, 0U),
++	ZX279133_PPU_JMP_INSN(ZFP_FRAG_PC, ZFP_TNL_RSS_DISP_PC + 19U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 72U, ZFP_TNL_RSS_DISP_PC + 20U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 86U, ZFP_TNL_RSS_DISP_PC + 21U),
++	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 100U, ZFP_TNL_RSS_DISP_PC + 22U),
++	0x0000000000000000ULL,
++};
++
++static const u64 zx279133_zfp_tnl_rss_body_prog[ZFP_TNL_RSS_BODY_WORDS] = {
++	/* Sub0 @ 11200..11235 -> fold @ 8214 */
++	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 0U,  32U, 36U, 52U, 56U, ZFP_RSS0_PC + 22U),
++	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 11U, 40U, 56U, 60U, 76U, ZFP_RSS0_PC + 22U),
++	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 22U, 36U, 40U, 56U, 60U, ZFP_RSS0_PC + 22U),
++	0ULL, 0ULL, 0ULL,
++	/* Sub1 @ 11236..11271 -> fold @ 8486 */
++	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 36U, 32U, 36U, 52U, 56U, ZFP_RSS1_PC + 26U),
++	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 47U, 40U, 56U, 60U, 76U, ZFP_RSS1_PC + 26U),
++	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 58U, 36U, 40U, 56U, 60U, ZFP_RSS1_PC + 26U),
++	0ULL, 0ULL, 0ULL,
++	/* Sub2 @ 11272..11315 -> save SPR[31]/SPR[16] + fold @ 8796 */
++	ZFP_TNL_SUB2_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 72U,  32U, 36U, 52U, 56U),
++	ZFP_TNL_SUB2_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 86U,  40U, 56U, 60U, 76U),
++	ZFP_TNL_SUB2_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 100U, 36U, 40U, 56U, 60U),
++	0ULL, 0ULL,
++};
++
+ static int zx279133_ppu_check_idle_range(const struct firmware *fw,
+ 					 u32 start_pc, u32 words)
+ {
+@@ -4719,19 +4802,53 @@
+ 				 "RX hash ESP anchor mismatch; retaining TCP/UDP RSS only\n");
+ 			want_esp = false;
+ 		} else {
+-			for (i = 0; i < ARRAY_SIZE(zx279133_esp_rss_ext_prog);
++			u64 esp_img[ZFP_ESP_WORDS];
++			bool want_tnl_rss =
++				!zx279133_ppu_check_idle_range(
++					fw, ZFP_TNL_RSS_DISP_PC,
++					ZFP_TNL_RSS_DISP_WORDS) &&
++				!zx279133_ppu_check_idle_range(
++					fw, ZFP_TNL_RSS_BODY_PC,
++					ZFP_TNL_RSS_BODY_WORDS);
++
++			memcpy(esp_img, zx279133_esp_rss_ext_prog,
++			       sizeof(esp_img));
++			for (i = 0; i < ARRAY_SIZE(zx279133_l3_unfrag_d12_prog);
+ 			     i += 4) {
+ 				ret = zx279133_ppu_hash_write(
+-					eth, ZX279133_PPU_ESP_D10_PC + i,
+-					&zx279133_esp_rss_ext_prog[i]);
++					eth, ZFP_FRAG_PC + i,
++					&zx279133_l3_unfrag_d12_prog[i]);
+ 				if (ret)
+ 					return ret;
+ 			}
+-			for (i = 0; i < ARRAY_SIZE(zx279133_l3_unfrag_d12_prog);
+-			     i += 4) {
++			if (want_tnl_rss) {
++				for (i = 0; i < ARRAY_SIZE(zx279133_zfp_tnl_rss_body_prog);
++				     i += 4) {
++					ret = zx279133_ppu_hash_write(
++						eth, ZFP_TNL_RSS_BODY_PC + i,
++						&zx279133_zfp_tnl_rss_body_prog[i]);
++					if (ret)
++						return ret;
++				}
++				for (i = 0; i < ARRAY_SIZE(zx279133_zfp_tnl_rss_disp_prog);
++				     i += 4) {
++					ret = zx279133_ppu_hash_write(
++						eth, ZFP_TNL_RSS_DISP_PC + i,
++						&zx279133_zfp_tnl_rss_disp_prog[i]);
++					if (ret)
++						return ret;
++				}
++				esp_img[9] = ZX279133_PPU_JMP_INSN(
++					ZFP_TNL_RSS_DISP_PC + 0U, ZFP_ESP_PC + 9U);
++				esp_img[21] = ZX279133_PPU_JMP_INSN(
++					ZFP_TNL_RSS_DISP_PC + 8U, ZFP_ESP_PC + 21U);
++				esp_img[31] = ZX279133_PPU_JMP_INSN(
++					ZFP_TNL_RSS_DISP_PC + 16U, ZFP_ESP_PC + 31U);
++				WRITE_ONCE(eth->zfp_tnl_rss_active, true);
++			}
++			for (i = 0; i < ARRAY_SIZE(esp_img); i += 4) {
+ 				ret = zx279133_ppu_hash_write(
+-					eth, ZX279133_PPU_TUN_D12_PC + i,
+-					&zx279133_l3_unfrag_d12_prog[i]);
++					eth, ZFP_ESP_PC + i, &esp_img[i]);
+ 				if (ret)
+ 					return ret;
+ 			}
+@@ -5069,9 +5186,85 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * zfp-tnl @ Zone G PC 5716..5723 (8 slots) + Zone E2 PC 11196..11199
++	 * (4 slots): closes the single-pass 4in6 & PPPoE+4in6 encapsulation gap
++	 * at PC 805 -> PC 3079..3130 -> ZFP_PPPOE_MAIN_PC (5308) across all
++	 * direct multi-port / PON boards while preserving SPR[2][1:0] via BIT(2).
++	 */
++	if (get_unaligned_be64(fw->data + 16 + 805 * 8) ==
++		    0x02905f078004e041ULL &&
++	    get_unaligned_be64(fw->data + 16 + 3079 * 8) ==
++		    0x0108060400912c80ULL &&
++	    get_unaligned_be64(fw->data + 16 + 3120 * 8) ==
++		    0x0108061880910520ULL &&
++	    get_unaligned_be64(fw->data + 16 + 3130 * 8) ==
++		    0x0108061d80910520ULL &&
++	    !zx279133_ppu_check_idle_range(fw, ZFP_TNL_DISP_PC,
++					   ZFP_TNL_DISP_WORDS) &&
++	    !zx279133_ppu_check_idle_range(fw, ZFP_TNL_RET_PC,
++					   ZFP_TNL_RET_WORDS)) {
++		static const u64 zfp_tnl_disp[ZFP_TNL_DISP_WORDS] = {
++			0x02905f078004e041ULL, /* 5716: r32[31:30]==2 -> 3047 (DECAP) */
++			ZFP_CBR_INSN(ZFP_TNL_DISP_PC + 4U, 32U, 30U, 2U, 1U, 0U),
++			ZX279133_PPU_JMP_INSN(806U, ZFP_TNL_DISP_PC + 2U),
++			0x0000000000000000ULL,
++			ZFP_MOVI_INSN(2U, 2U, 1U, 1U), /* 5720: SPR[2][2] <- 1 */
++			ZX279133_PPU_JMP_INSN(3079U, ZFP_TNL_DISP_PC + 5U),
++			0x0000000000000000ULL,
++			0x0000000000000000ULL,
++		};
++		static const u64 zfp_tnl_ret[ZFP_TNL_RET_WORDS] = {
++			ZFP_CBR_INSN(290U, 2U, 2U, 1U, 0U, 0U),
++			ZFP_MOVI_INSN(2U, 2U, 1U, 0U), /* 11197: SPR[2][2] <- 0 */
++			ZX279133_PPU_JMP_INSN(ZFP_PPPOE_MAIN_PC,
++					      ZFP_TNL_RET_PC + 2U),
++			0x0000000000000000ULL,
++		};
++		u64 rblk[4];
++
++		for (i = 0; i < ARRAY_SIZE(zfp_tnl_disp); i += 4) {
++			ret = zx279133_ppu_hash_write(
++				eth, ZFP_TNL_DISP_PC + i, &zfp_tnl_disp[i]);
++			if (ret)
++				return ret;
++		}
++		ret = zx279133_ppu_hash_write(eth, ZFP_TNL_RET_PC, zfp_tnl_ret);
++		if (ret)
++			return ret;
++
++		ret = zx279133_ppu_instruction_read(eth, 3076, rblk);
++		if (ret)
++			return ret;
++		rblk[3] = ZX279133_PPU_BR_INSN(ZFP_TNL_RET_PC, 3080U, 0x2c80U);
++		ret = zx279133_ppu_hash_write(eth, 3076, rblk);
++		if (ret)
++			return ret;
++
++		ret = zx279133_ppu_instruction_read(eth, 3120, rblk);
++		if (ret)
++			return ret;
++		rblk[0] = ZX279133_PPU_JMP_INSN(ZFP_TNL_RET_PC, 3120U);
++		ret = zx279133_ppu_hash_write(eth, 3120, rblk);
++		if (ret)
++			return ret;
++
++		ret = zx279133_ppu_instruction_read(eth, 3128, rblk);
++		if (ret)
++			return ret;
++		rblk[2] = ZX279133_PPU_JMP_INSN(ZFP_TNL_RET_PC, 3130U);
++		ret = zx279133_ppu_hash_write(eth, 3128, rblk);
++		if (ret)
++			return ret;
++
++		WRITE_ONCE(eth->zfp_tnl_4in6_active, true);
++	}
++
+ 	for (i = 0; i < 4; i++)
+ 		block[i] = get_unaligned_be64(fw->data + 16 + (804 + i) * 8);
+-	block[3] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_PPPOE_MAIN_PC, 807U);
++	if (READ_ONCE(eth->zfp_tnl_4in6_active))
++		block[1] = ZX279133_PPU_JMP_INSN(ZFP_TNL_DISP_PC, 805U);
++	block[3] = ZX279133_PPU_JMP_INSN(ZFP_PPPOE_MAIN_PC, 807U);
+ 	ret = zx279133_ppu_hash_write(eth, 804, block);
+ 	if (ret)
+ 		return ret;
+@@ -7180,21 +7373,49 @@
+ #define ZX279133_PPU_PC921_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_B_PC, 921U)
+ 
+ /*
+- * Zone E2 @ PC 11124..11135 (12 words, 0 golden slots):
+- *  - 11124..11127: D-19_ext (Hook PC 590)
+- *  - 11128..11131: D-20 Stub A'_ext (Hook PC 344; wired <16 returns in 1 cycle)
+- *  - 11132..11135: D-20 Stub B'_ext (Hook PC 921; wired <16 returns in 1 cycle)
++ * zfp-x2g5 + zfp-mesh Zone E2 blocks (0 golden slots):
++ *  - ZFP_X2G5_IN_PC   (11124..11135, 12 words): UNI 57 ingress + 8-word FTTR gemport reserve
++ *  - ZFP_X2G5_STUB_PC (11164..11179, 16 words): Stub A' (344) & Stub B' (921) routing
++ *    r15 < 16 -> wired, 16..55/58+ -> Wi-Fi PC 4842, r15 == 56 -> ZFP_MESH_PC, r15 == 57 -> UNI 57
++ *  - ZFP_MESH_PC      (11180..11195, 16 words): FTTR mini-OLT UNI 56 (0x0702) pre-reserved target
+  */
+-static const u64 zx279133_ppu_comp_ext_prog[ZX279133_PPU_COMP_EXT_WORDS] = {
+-	/* 11124 */ 0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
+-	ZX279133_PPU_BR_INSN(2189U, ZX279133_PPU_COMP_D19_PC + 3U, 0x2820U),
+-	ZX279133_PPU_JMP_INSN(591U, ZX279133_PPU_COMP_D19_PC + 3U),
+-	/* 11128 */ 0x02980a7800033a07ULL, 0x02909678000d4727ULL,
+-	ZX279133_PPU_CALL_INSN(ZX279133_PPU_COMP_D20_CORE_PC),
+-	ZX279133_PPU_JMP_INSN(345U, ZX279133_PPU_COMP_D20_STUB_A_PC + 3U),
+-	/* 11132 */ 0x02981c7800035a07ULL, 0x02909678000d4727ULL,
+-	ZX279133_PPU_CALL_INSN(ZX279133_PPU_COMP_D20_CORE_PC),
+-	ZX279133_PPU_JMP_INSN(922U, ZX279133_PPU_COMP_D20_STUB_B_PC + 3U),
++static const u64 zx279133_ppu_comp_ext_prog[ZFP_X2G5_IN_WORDS] = {
++	/* 11124..11127: Hook PC 590 */
++	0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
++	ZX279133_PPU_BR_INSN(2189U, ZFP_X2G5_IN_PC + 3U, 0x2820U),
++	ZX279133_PPU_JMP_INSN(591U, ZFP_X2G5_IN_PC + 3U),
++	/* 11128..11135: 8-word IDLE reserve for FTTR 0x0702 gemport_id snapshot */
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++};
++
++#define ZFP_X2G5_STUB_V3(stub_pc, ret_pc) \
++	ZFP_CBR_CMP_INSN((ret_pc), 15U, 0U, 8U, 16U, 6U), \
++	ZFP_CBR_CMP_INSN(4842U, 15U, 0U, 8U, ZX279133_ZX201_FTTR_UNI_PORT, 6U), \
++	ZFP_CBR_CMP_INSN(4842U, 15U, 0U, 8U, ZX279133_ZX201_UNI_PORT + 1U, 5U), \
++	0x0500807800008520ULL, /* copy SPR[2][0] <- SPR[15][0], clr=1 */ \
++	0x0000000000000000ULL, /* 1-cycle RAW guard */ \
++	ZX279133_PPU_BR_INSN((stub_pc) + 6U, ZFP_MESH_PC, 0x1000U), \
++	ZX279133_PPU_CALL_INSN(ZFP_X2G5_CORE_PC), \
++	ZX279133_PPU_JMP_INSN((ret_pc), (stub_pc) + 7U)
++
++static const u64 zx279133_zfp_x2g5_stubs_prog[ZFP_X2G5_STUB_WORDS] = {
++	ZFP_X2G5_STUB_V3(ZFP_X2G5_STUB_A_PC, 345U),
++	ZFP_X2G5_STUB_V3(ZFP_X2G5_STUB_B_PC, 922U),
++};
++
++static const u64 zx279133_zfp_mesh_prog[ZFP_MESH_WORDS] = {
++	/* Safe 0-CPU discard anchor (PC 4256) until FTTR downlink arms 0x0702 encap */
++	ZX279133_PPU_JMP_INSN(4256U, ZFP_MESH_PC),
++	0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
++	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+ };
+ 
+ /*
+@@ -7227,26 +7448,43 @@
+ 	if (get_unaligned_be64(fw->data + 16 + 590 * 8) != ZX279133_PPU_PC590_ORIG ||
+ 	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
+ 	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
+-	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_COMP_D19_PC,
++	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_IN_PC,
+ 					  ARRAY_SIZE(zx279133_ppu_comp_ext_prog)) ||
+-	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_COMP_D20_CORE_PC,
++	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_STUB_A_PC,
++					  ZFP_X2G5_STUB_WORDS + ZFP_MESH_WORDS) ||
++	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_CORE_PC,
+ 					  ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog)))
+ 		return -ESTALE;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog); i += 4) {
+ 		ret = zx279133_ppu_hash_write(
+-			eth, ZX279133_PPU_COMP_D20_CORE_PC + i,
++			eth, ZFP_X2G5_CORE_PC + i,
+ 			&zx279133_ppu_comp_d20_core_prog[i]);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_ext_prog); i += 4) {
+ 		ret = zx279133_ppu_hash_write(
+-			eth, ZX279133_PPU_COMP_D19_PC + i,
++			eth, ZFP_X2G5_IN_PC + i,
+ 			&zx279133_ppu_comp_ext_prog[i]);
+ 		if (ret)
+ 			return ret;
+ 	}
++	for (i = 0; i < ARRAY_SIZE(zx279133_zfp_mesh_prog); i += 4) {
++		ret = zx279133_ppu_hash_write(
++			eth, ZFP_MESH_PC + i,
++			&zx279133_zfp_mesh_prog[i]);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < ARRAY_SIZE(zx279133_zfp_x2g5_stubs_prog); i += 4) {
++		ret = zx279133_ppu_hash_write(
++			eth, ZFP_X2G5_STUB_A_PC + i,
++			&zx279133_zfp_x2g5_stubs_prog[i]);
++		if (ret)
++			return ret;
++	}
++	WRITE_ONCE(eth->zfp_mesh_loaded, true);
+ 
+ 	for (i = 0; i < 4; i++)
+ 		blk[i] = get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
+@@ -7270,8 +7508,8 @@
+ 		return ret;
+ 
+ 	dev_info(eth->dev,
+-		 "PPU companion D-19/D-20 armed on mcode_intel (UNI%u)\n",
+-		 ZX279133_ZX201_UNI_PORT);
++		 "PPU zfp-x2g5/zfp-mesh armed on mcode_intel (UNI%u + FTTR UNI%u)\n",
++		 ZX279133_ZX201_UNI_PORT, ZX279133_ZX201_FTTR_UNI_PORT);
+ 	return 0;
+ }
+ 
+@@ -7690,6 +7928,22 @@
+ 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
+ 
+ 	if (arm) {
++		if (!arm_d13u) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZFP_L2B_EPON_IN_PC, ZFP_L2B_EPON_IN_WORDS);
++			if (ret)
++				goto out_gate;
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZFP_L2B_EPON_EG_PC, ZFP_L2B_EPON_EG_WORDS);
++			if (ret)
++				goto out_gate;
++		}
++		if (!arm_d21) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZFP_L2B_WIFI_PC, ZFP_L2B_WIFI_WORDS);
++			if (ret)
++				goto out_gate;
++		}
+ 		if (arm_d13u) {
+ 			const u64 *d13u_eg =
+ 				&d13u_prog[ZX279133_PPU_L2BR_D13U_IN_WORDS];
+@@ -7748,6 +8002,15 @@
+ 		WRITE_ONCE(eth->ppu_l2br_d21_active, arm_d21);
+ 		WRITE_ONCE(eth->ppu_l2br_d13u_active, arm_d13u);
+ 		WRITE_ONCE(eth->ppu_l2br_ext_active, true);
++	} else {
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_L2B_PC, ZFP_L2B_WORDS + ZFP_L2B_EXT_WORDS);
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_L2B_EPON_IN_PC, ZFP_L2B_EPON_IN_WORDS);
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_L2B_EPON_EG_PC, ZFP_L2B_EPON_EG_WORDS);
++		(void)zx279133_ppu_scrub_idle_range(
++			eth, ZFP_L2B_WIFI_PC, ZFP_L2B_WIFI_WORDS);
+ 	}
+ 
+ out_gate:
+@@ -8283,6 +8546,9 @@
+ 	WRITE_ONCE(eth->rx_hash_active, false);
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
+ 	WRITE_ONCE(eth->rx_hash_esp_active, false);
++	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
++	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
++	WRITE_ONCE(eth->zfp_mesh_loaded, false);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+@@ -8325,6 +8591,12 @@
+ 		return -ESTALE;
+ 	}
+ 	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
++	tail_base = eth->is_zx279132 ?
++		    ZX279132_PPU_OEM_TAIL_START : ZX279133_PPU_OEM_TAIL_START;
++	/* Establish deterministic 100% IDLE baseline across Zone G / E1 / E2 */
++	ret = zx279133_ppu_scrub_idle_range(eth, first, tail_base - first);
++	if (ret)
++		goto out_gate;
+ 
+ 	if (eth->is_zx279132) {
+ 		u64 *img = kvcalloc(first, sizeof(*img), GFP_KERNEL);
+@@ -8584,6 +8856,9 @@
+ 	WRITE_ONCE(eth->rx_hash_active, false);
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
+ 	WRITE_ONCE(eth->rx_hash_esp_active, false);
++	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
++	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
++	WRITE_ONCE(eth->zfp_mesh_loaded, false);
+ }
+ 
+ static const u32 zx279133_spa_tpid_values[] = {
+@@ -8858,7 +9133,7 @@
+ 	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
+ 	if (!eth->is_zx279132)
+ 		writel((eth->nppu_late_saved[1] & ~ZX279133_GLB_OAM_MASK) |
+-		       (eth->multi_port_mode ? ZX279133_GLB_OAM_SG351_VALUE :
++		       (eth->multi_port_mode ? ZX279133_GLB_OAM_DIRECT_VALUE :
+ 					       ZX279133_GLB_OAM_VALUE),
+ 		       eth->base + ZX279133_GLB_OAM_EN);
+ 	eth->nppu_late_prepared = true;
+@@ -9012,8 +9287,8 @@
+ 	dev_info(eth->dev, "NP init: MF port PPU setup done\n");
+ 
+ 	if (eth->multi_port_mode) {
+-		dev_info(eth->dev, "NP init: SG351 ports bring-up begin\n");
+-		ret = zx279133_sg351_ports_bringup(eth);
++		dev_info(eth->dev, "NP init: direct ports bring-up begin\n");
++		ret = zx279133_direct_ports_bringup(eth);
+ 	} else {
+ 		dev_info(eth->dev, "NP init: LAN port bring-up begin\n");
+ 		ret = zx279133_lan_port_bringup(eth);

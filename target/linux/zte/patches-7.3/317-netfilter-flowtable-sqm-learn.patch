@@ -1082,7 +1082,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- /dev/null
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -0,0 +1,7827 @@
+@@ -0,0 +1,7831 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * NPU-SQM v5: 1000-slot PPU SRAM L3/L4/L7 DPI integration (D-07 + D-11),
@@ -4463,6 +4463,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	bool pkt_from_lan = false, has_mac = false, lan_init, had_mark;
 +	bool sq_en, split_en, pending_custom_l7 = false, pending_any_l7 = false;
 +	bool tls_truncated = false;
++	bool is_http = false;
 +	u8 *buf = this_cpu_ptr(nf_sqm_tls_scratch);
 +	const u8 *p = NULL;
 +	unsigned long now;
@@ -4736,7 +4737,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +							host_buf, sizeof(host_buf),
 +							&tls_truncated);
 +		} else if (inspect_len >= 14 && p[0] != 0x16) {
-+			(void)nf_sqm_parse_http_req(
++			is_http = nf_sqm_parse_http_req(
 +				p, inspect_len, uri_buf, sizeof(uri_buf), &uri_len,
 +				host_buf, sizeof(host_buf), &host_len);
 +		}
@@ -4777,7 +4778,10 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +						       skb->len, true, now);
 +			spin_unlock_bh(&sqm->lock);
 +			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id, app_id);
-+			atomic64_inc(&sqm->dpi_sni);
++			if (is_http)
++				atomic64_inc(&sqm->dpi_web);
++			else
++				atomic64_inc(&sqm->dpi_sni);
 +			WRITE_ONCE(ct->mark,
 +				   nf_sqm_encode_final_mark(dq, df, dm | ect_flag));
 +			return true;
@@ -8912,7 +8916,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +EXPORT_SYMBOL_GPL(nf_flow_sqm_set_hw_ops);
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1035,6 +1035,9 @@
+@@ -1036,6 +1036,9 @@
  #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
  	__u16			tc_index;	/* traffic control index */
  #endif

@@ -276,9 +276,9 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 			 */
 			bool is_transparent =
 				(rm_tags == 0U && trt_in_prio == 15U && trt_out_prio == 15U) ||
-				(rm_tags == 1U && trt_in_prio != 15U &&
+				(rm_tags == 1U && trt_in_prio != 15U && trt_out_prio == 15U &&
 				 (trt_in_vid == 4096U || trt_in_vid == 4097U)) ||
-				(rm_tags == 1U && trt_out_prio != 15U &&
+				(rm_tags == 1U && trt_out_prio != 15U && trt_in_prio == 15U &&
 				 (trt_out_vid == 4096U || trt_out_vid == 4097U));
 
 			if (is_transparent) {
@@ -1619,9 +1619,14 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 	sb_puts(sb, ",\"authentication_meaning\":");
 	sb_put_json_str(sb, zte_auth_meaning_str(ctx->auth_status));
 
-	sb_appendf(sb, ",\"enhanced_security\":%s,\"enh_sec_enabled\":%s",
-		   ctx->cfg.enh_sec_enable ? "true" : "false",
-		   ctx->cfg.enh_sec_enable ? "true" : "false");
+	{
+		bool enh_sec_active = ctx->cfg.enh_sec_enable &&
+				      ctx->cfg.pon_mode != ZTE_PON_MODE_GPON;
+
+		sb_appendf(sb, ",\"enhanced_security\":%s,\"enh_sec_enabled\":%s",
+			   enh_sec_active ? "true" : "false",
+			   enh_sec_active ? "true" : "false");
+	}
 	sb_puts(sb, ",\"enhanced_security_mode\":");
 	sb_put_json_str(sb, zte_enh_mode_to_str(ctx->esc_active_mode));
 	sb_puts(sb, ",\"enh_sec_mode\":");
