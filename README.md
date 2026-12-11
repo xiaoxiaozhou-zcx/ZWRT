@@ -39,21 +39,21 @@
 | ZFP 模块 | 所在区域 / PC 范围 | 核心功能说明 | 加载与硬件门控策略 |
 | :--- | :--- | :--- | :--- |
 | **`zfp-rss`** | Zone E1 (`8192..8907`) | 硬件接收流哈希分发（RX RSS），多核负载均衡并协同 `zfp-tun` 分流队列 | 全机型默认启用 |
-| **`zfp-esp`** | Zone G (`5272..5303`) | IPsec ESP 硬件接收分流与 GRO 卸载，联动 BTTL SEC 硬件加解密 | 全机型默认启用 |
+| **`zfp-esp`** | Zone G (`5272..5303`) | IPsec ESP 硬件接收分流与 GRO 卸载（Sub1/Sub2 入口补设 `L3` 偏移基址并联动下游 `zfp-tnl-rss`），配合 BTTL SEC 硬件加解密 | 全机型默认启用（`ZX279132` 跳过并保持 IDLE） |
 | **`zfp-pppoe`** / **`zfp-onu`** | Zone G (`5304..5315`)<br>Zone E1 (`8908..8943`) | PPPoE 与直连 ONU 光口硬件封解包及快转分发入口 | 全机型 / 直连光猫按需启用 |
 | **`zfp-omci`** | Zone E1 (`8944..8955`) | 原生光猫 OMCI 管理通道 IDM 硬件收发加速 | 仅 PON 机型启用；非 PON 机型 0 槽 IDLE |
-| **`zfp-l2b`** / **`zfp-l2b-epon`** / **`zfp-l2b-wifi`** | Zone G (`5356..5639`)<br>Zone E2 (`11100..`) | 纯二层透明桥、LAN↔LAN、EPON 裸桥及有线↔无线二层单播硬件快转（替代原 `D-13 v2` / `D-21`），带 STP 转发态守卫 | 按桥接模式动态加载；纯 L3 模式下自动清零回 IDLE |
+| **`zfp-l2b`** / **`zfp-l2b-epon`** / **`zfp-l2b-wifi`** | Zone G (`5356..5639`)<br>Zone E2 (`11100..`) | 纯二层透明桥、LAN↔LAN、EPON 裸桥及有线↔无线二层单播硬件快转，带 STP 转发态守卫 | 按桥接模式动态加载；纯 L3 模式下自动清零回 IDLE |
 | **`zfp-tnl`** | Zone G (`5716..5723`)<br>Zone E2 (`11196..11199`) | 单通 / 双通 4in6、PPPoE+4in6 与 NAT66 的 ZCAM 硬件内联封装 | 全机型支持，默认启用 PPPoE+4in6 加速 |
 | **`zfp-tnl-rss`** | Zone G (`5724..5747`)<br>Zone E2 (`11200..11315`) | 隧道封装流量（4in6 / 6in4 / GRE 等）按内层五元组对称哈希 RSS 分发 | 全机型默认启用 |
-| **`zfp-sqm`** | Zone E2 (`10800..`) | NPU Smart SQM v5 硬件队列调度、2028 桶 PLCR 限速、DPI 与 USCH 遥测（原 `D-07`） | 支持无损动态开关（默认透传不降速） |
-| **`zfp-acl`** | Zone E2 (`10808..`) | 本地转发 ACL 与客户端级硬件限速控制（原 `D-14 v2`） | 随 `zte-client-limits` / NPU 策略联动 |
-| **`zfp-wifi`** / **`zfp-wmm`** | Zone E2 (`10824..10875`) | 无线硬件快转、Fake-IP 旁路、每 VAP 隔离/回环及 SQM→WMM DSCP 映射（原 `D-15` / `D-17`） | 通用无线快转常驻；WMM 仅带硬件 WOE 机型启用 |
+| **`zfp-sqm`** | Zone E2 (`10800..`) | NPU Smart SQM v5 硬件队列调度、2028 桶 PLCR 限速、DPI 与 USCH 遥测 | 支持无损动态开关（默认透传不降速） |
+| **`zfp-acl`** | Zone E2 (`10808..`) | 本地转发 ACL 与客户端级硬件限速控制 | 随 `zte-client-limits` / NPU 策略联动 |
+| **`zfp-wifi`** / **`zfp-wmm`** | Zone E2 (`10824..10875`) | 无线硬件快转、Fake-IP 旁路、每 VAP 隔离/回环及 SQM→WMM DSCP 映射 | 通用无线快转常驻；WMM 仅带硬件 WOE 机型启用 |
 | **`zfp-woe-mtk`** / **`zfp-woe-qca`** | Zone G (`5640..5715`)<br>Zone E2 (`10896..11099`) | 0-CPU WOE 无线硬件卸载互斥覆盖区：MT7916（`mt76`）与 QCN9224（`ath12k`）独立适配 | 按无线芯片互斥加载；无 Wi-Fi 机型 0 槽 IDLE |
 | **`zfp-x2g5`** | Zone G (`5324..5355`)<br>Zone E2 (`11124..11179`) | `ZX279201` 伴随桥 10GBASE-R `UNI57` 2.5G 网口硬件卸载 | 仅配备 `ZX279201` 伴随桥机型启用 |
 | **`zfp-mesh`** | Zone E2 (`11180..11195`) | FTTR `UNI56` 及 802.11s / 4-addr WDS Mesh 回程与漫游硬件快转预留 | 伴随桥 / FTTR & Mesh 场景按需启用 |
 | **`zfp-usb`** | Zone E2 (`11136..11163`) | USB 网卡 / 外设 NPU 硬件回环快转（独立 vport 47 / SSCH Port 0） | 按设备树活跃 xHCI 节点动态门控加载 |
-| **`zfp-tun`** | Zone E2 (`11800..11855`) | 多 TUN 零 `sk_buff` XDP 直通与双栈 Fake-IP Bit-Trie 硬件分流（原 `D-04`），适配 Mihomo / Sing-box / Prism 等 | `ZX279133` 随 `kmod-npu-tun` 启用（`ZX279132` 跳过） |
-| **`zfp-frag`** | Zone E2 (`11856..11867`) | L3 MTU 检查与分片硬件协同处理（原 `D-12`） | 全机型默认启用 |
+| **`zfp-tun`** | Zone E2 (`11800..11855`) | 多 TUN 零 `sk_buff` XDP 直通与双栈 Fake-IP Bit-Trie 硬件分流，适配 Mihomo / Sing-box / Prism 等 | `ZX279133` 随 `kmod-npu-tun` 启用（`ZX279132` 跳过） |
+| **`zfp-frag`** | Zone E2 (`11856..11867`) | L3 MTU 检查与分片硬件协同处理 | 全机型默认启用 |
 
 ---
 
@@ -219,7 +219,7 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 
 `zwrt-ppu-selftest` 覆盖的 9 大测试域说明：
 1. **`1.zfp-rss-esp-tnlrss`**：`npu.ko` 微码版本、Zone E1 `zfp-rss`、Zone G `zfp-esp`、隧道内层对称散列 `zfp-tnl-rss`、Zone E2 `zfp-frag`（`ZX279132` 额外校验 `PC 8972..9063` 冷启动 SPR 清零序言与 0 黄金槽占用）；
-2. **`2.zfp-wifi-woe-overlay`**：`zx279133_wifi` 状态核验——`zfp-wifi`（D-15）无线快转槽位为全机型常驻；`0-WOE` 机型要求导出字段 `d16/d17/d21` 为 0 且 `woe_present=0`，`mt76` / `ath12k` 机型校验各自 WOE 覆盖区；
+2. **`2.zfp-wifi-woe-overlay`**：`zx279133_wifi` 状态核验——`zfp-wifi` 无线快转槽位为全机型常驻；`0-WOE` 机型要求导出字段 `d16/d17/d21` 为 0 且 `woe_present=0`，`mt76` / `ath12k` 机型校验各自 WOE 覆盖区；
 3. **`3.zfp-pppoe-tnl-acl`**：WAN 双栈 PPPoE/IPoE、`zfp-tnl` 单/双趟 `4in6` & `PPPoE+4in6`（`tun_4in6_pppoe`）及 `zfp-acl` 源 MAC 限速门控（读取 `zx279133-wanid` 记录并统计 `pppoe`/`4in6` 条数）；
 4. **`4.fnoffload-ZCAM-BMU`**：`fnoffload.ko` ZCAM 硬件流表、IPv6 地址变更流表驱逐与 `zx279133-tm` BMU 页池（`bppe_cnt + bppi_cnt`，漂移 `<= 128`）零泄漏审计；
 5. **`5.zfp-omci-PON-SerDes`**：PON SerDes 声明式 HAL、Zone E1 `PC 8944` `zfp-omci` IDM 队列零阻塞及光模块健康检查（读取 `zx279133_pon/status` 的 `mode/init_stage/onu_state/pll_locked/rx_los` 等）；

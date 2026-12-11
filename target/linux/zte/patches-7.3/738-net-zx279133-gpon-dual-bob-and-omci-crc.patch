@@ -699,6 +699,15 @@ zte_gpon.ko and np.ko:
  		return;
  
  	tconts[ntcont++] = 0;
+@@ -3089,7 +3427,7 @@
+ 	if (pon->pon_onu_id < 0x3fe)
+ 		gems[ngem++] = pon->pon_onu_id;
+ 
+-	/* Prefer active D-13 optical bridge GEM in monitor slot 1 */
++	/* Prefer active zfp-l2b optical bridge GEM in monitor slot 1 */
+ 	if (pon->eth) {
+ 		for (i = 0; i < ZX279133_MAX_L2_PON_BRIDGES &&
+ 			    ngem < ARRAY_SIZE(gems); i++) {
 @@ -3151,10 +3489,12 @@
  	if (pon->pon_mode == ZTE_PON_MODE_GPON) {
  		u32 bw_off = 0x94180 + 4U * (tcont_idx / 5U);
@@ -815,6 +824,15 @@ zte_gpon.ko and np.ko:
  		ret = zx279133_pon_lp_send_omci(pon, pon->omci_tx_scratch,
  						wire_len, mode);
  	} else if (mode == 5) {
+@@ -4150,7 +4521,7 @@
+ 			 * No PUSH_ANI rule for untagged UNI traffic: the CPU
+ 			 * slowpath sends/receives bare `pon` frames untagged on
+ 			 * the LLID, so offload the bridge with an untagged wire
+-			 * (D-13u) that mirrors that exact behaviour.
++			 * (zfp-l2b-epon) that mirrors that exact behaviour.
+ 			 */
+ 			out->uni_vid = 0;
+ 			out->wire_vid = 0;
 @@ -4498,6 +4869,7 @@
  			bool keep = false;
  

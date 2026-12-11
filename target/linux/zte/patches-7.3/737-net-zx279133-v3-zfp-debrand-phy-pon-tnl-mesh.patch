@@ -3849,6 +3849,44 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (READ_ONCE(eth->phys_ports[port].ndev) &&
 --- a/drivers/net/ethernet/zte/zx279133-wifi.h
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.h
+@@ -25,14 +25,14 @@
+ #define ZX279133_WIFI_IDM_PUNT_Q	11U /* polled active IDM Q11 (Q16 is unpolled) */
+ 
+ /*
+- * D-15 PPU <-> IDM metadata signatures (zero 0x533, unified 133/132):
+- *  - Downstream/cross-band egress (D-15a @ PC 10824..10839):
++ * zfp-wifi PPU <-> IDM metadata signatures (zero 0x533, unified 133/132):
++ *  - Downstream/cross-band egress (zfp-wifi-tx @ PC 10824..10839):
+  *    desc->metadata[3] = 0x57468000 | (da_port & 0x3f)
+  *    desc->length_flags[21:16] = da_port (16..47)
+  *  - Native NP2/WOE downlink Wi-Fi TX trap (desc->metadata[0] & 0xff == 0x64):
+  *    MUST be sent to target Wi-Fi egress via dev_queue_xmit(), NEVER netif_receive_skb().
+- *  - D-16b WOE RX punt traps: 0x62 (RX err/non-data 32B hdr), 0x63 (no-BA 48B hdr).
+- *  - Upstream ingress (D-15b @ PC 7196..7215):
++ *  - zfp-woe-mtk-rx WOE RX punt traps: 0x62 (RX err/non-data 32B hdr), 0x63 (no-BA 48B hdr).
++ *  - Upstream ingress (zfp-wifi-rx @ PC 10840..10847):
+  *    desc->metadata[1] = 0x50000000 | ((in_port & 0x3f) << 16)
+  */
+ #define ZX279133_PPU_META3_WIFI_MASK	0xffffffc0U
+@@ -51,12 +51,12 @@
+ #define ZX279133_WLTBL_MUL_FOOTER	0xa7U
+ #define ZX279133_WLTBL_MUL_SELECTOR	0x07U
+ 
+-/* SDT 0x65 (bssid) bnode[3] (r36) Phase C D-17 per-VAP policy bits */
+-#define ZX279133_WIFI_VPORT_F_ISOLATE		BIT(24)	/* D-17a: 0-CPU hairpin DROP -> PC 4256 */
+-#define ZX279133_WIFI_VPORT_F_HAIRPIN_CPU	BIT(23)	/* D-17a: hairpin CPU 0x65 trap -> PC 4789 */
+-#define ZX279133_WIFI_VPORT_F_MC2UC		BIT(22)	/* D-17c: per-VAP SDT 0x6f MC-to-UC gate */
+-
+-/* SDT 0x64 (global) gnode[1] (r32) Phase C D-17b SQM->WMM QoS gate bit */
++/* SDT 0x65 (bssid) bnode[3] (r36) Phase C zfp-wmm per-VAP policy bits */
++#define ZX279133_WIFI_VPORT_F_ISOLATE		BIT(24)	/* zfp-wmm: 0-CPU hairpin DROP -> PC 4256 */
++#define ZX279133_WIFI_VPORT_F_HAIRPIN_CPU	BIT(23)	/* zfp-wmm: hairpin CPU 0x65 trap -> PC 4789 */
++#define ZX279133_WIFI_VPORT_F_MC2UC		BIT(22)	/* zfp-wmm: per-VAP SDT 0x6f MC-to-UC gate */
++
++/* SDT 0x64 (global) gnode[1] (r32) Phase C zfp-wmm SQM->WMM QoS gate bit */
+ #define ZX279133_WIFI_GLOBAL_F_WMM_QOS		BIT(28)
+ 
+ struct zx279133_wifi_sta_entry {
 @@ -123,6 +123,7 @@
  	bool isolate;
  	bool hairpin_cpu;
@@ -3868,7 +3906,43 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);
 --- a/drivers/net/ethernet/zte/zx279133-wifi.c
 +++ b/drivers/net/ethernet/zte/zx279133-wifi.c
-@@ -114,7 +114,7 @@
+@@ -7,15 +7,15 @@
+  * to mt_wifi.ko, while also supporting standard cfg80211/mac80211 WLAN netdevs
+  * and explicit WLTBL/WOE registration via <linux/zte_woe.h>.
+  *
+- * Datapath architecture (Disp 1936 @ PPU PC 5316..5323 + D-15a/b @ PC 10824..10847, zero 0x533 ERAM opcodes):
++ * Datapath architecture (Disp 1936 @ PPU PC 5316..5323 + zfp-wifi-tx/rx @ PC 10824..10847, zero 0x533 ERAM opcodes):
+  *  - Upstream (mtwifi -> __netif_receive_skb_core -> IDM CPU TX -> PPU PC 561):
+  *    Unicast IPv4/IPv6/PPPoE data frames enter PPU with in_port = 16..47;
+  *    ZCAM/SE-DDR hits transmit at wire speed out PON (USCH), LAN (SSCH), or
+- *    cross-band WiFi (D-15a), applying NAT, PPPoE, 4in6, VLAN, and PLCR-4K SQM.
++ *    cross-band WiFi (zfp-wifi-tx), applying NAT, PPPoE, 4in6, VLAN, and PLCR-4K SQM.
+  *    Unlearned/slow frames punt back with source_port = 16..47 and
+  *    skb->zte_wifi_punted = 1 so Linux br-lan / nf_flow_table learns them
+  *    cleanly without loops.
+- *  - Downstream / LAN->WiFi (PON/LAN -> PPU -> D-15a -> IDM Q11/Q15 -> mtwifi):
++ *  - Downstream / LAN->WiFi (PON/LAN -> PPU -> zfp-wifi-tx -> IDM Q11/Q15 -> mtwifi):
+  *    PPU executes full NAT/PPPoE/4in6/VLAN/TTL/CSUM/PLCR-4K and stamps
+  *    0x57468000 | da_port in desc->metadata[3], steering even vports (2.4G)
+  *    to Q11 (CPU1) and odd vports (5G) to Q15 (CPU0) for direct dev_queue_xmit
+@@ -80,7 +80,7 @@
+ 
+ module_param_cb(wifi_d15_en, &zx279133_wifi_d15_en_ops, &wifi_d15_en, 0644);
+ MODULE_PARM_DESC(wifi_d15_en,
+-		 "Auto-bind WLAN netdevs for D-15 NPU fastpath when hardware WOE is disabled (default: Y)");
++		 "Auto-bind WLAN netdevs for zfp-wifi NPU fastpath when hardware WOE is disabled (default: Y)");
+ 
+ static int zx279133_wifi_wmm_qos_set(const char *val,
+ 				     const struct kernel_param *kp)
+@@ -107,14 +107,14 @@
+ 
+ module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
+ MODULE_PARM_DESC(wifi_wmm_qos,
+-		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU D-17b (default: Y)");
++		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
+ 
+ static inline u32
+ zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
  {
  	u32 flags = 0;
  
@@ -3888,6 +3962,49 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
  			struct wiphy *wiphy = dev->ieee80211_ptr->wiphy;
  
+@@ -425,8 +429,8 @@
+  * Check whether a non-PPPoE unicast Ethernet frame arriving on @dev targets a
+  * local L3 gateway MAC (unbridged VAP MAC, bridge master MAC, or VLAN/macvlan
+  * SVI upper MAC). Pure L2 intra-bridge frames addressed to peer LAN/Wi-Fi
+- * hosts must stay on Linux br-lan when hardware Wi-Fi L2 offload (D-21 / WOE)
+- * is inactive; steering them into D-15b causes 100% PPU My-MAC/FDB miss and
++ * hosts must stay on Linux br-lan when hardware Wi-Fi L2 offload (zfp-l2b-wifi / WOE)
++ * is inactive; steering them into zfp-wifi-rx causes 100% PPU My-MAC/FDB miss and
+  * cross-CPU IDM punt reordering.
+  */
+ static bool zx279133_wifi_dmac_is_l3_target_rcu(struct net_device *dev,
+@@ -466,8 +470,8 @@
+ /*
+  * Fast upstream ingress check in __netif_receive_skb_core().
+  * Only steers L3-destined unicast non-SYN/FIN/RST IPv4/IPv6/PPPoE TCP/UDP data
+- * frames into PPU when hardware flowtable offload is active (D-13 v2 only
+- * accelerates wired/PON ports 0..6 when D-21 WOE is off); pure L2 intra-bridge
++ * frames into PPU when hardware flowtable offload is active (zfp-l2b only
++ * accelerates wired/PON ports 0..6 when zfp-l2b-wifi WOE is off); pure L2 intra-bridge
+  * traffic and control frames stay on the native Linux stack in-order.
+  */
+ static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
+@@ -493,7 +497,7 @@
+ 	if (likely(!slot) || unlikely(!READ_ONCE(slot->up)))
+ 		return false;
+ 
+-	/* Under active HW WOE (D-16/D-18), non-MTK backend, or D-15 opt-out, Wi-Fi SKBs stay on Linux stack */
++	/* Under active HW WOE (zfp-woe-mtk/qca), non-MTK backend, or zfp-wifi opt-out, Wi-Fi SKBs stay on Linux stack */
+ 	if (!READ_ONCE(slot->is_usb) &&
+ 	    (READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
+ 	     READ_ONCE(eth->wifi_woe_hw_active) ||
+@@ -817,9 +821,9 @@
+ 			return;
+ 	}
+ 	/*
+-	 * Race-free D-17c sequencing: keep mul_to_uni_dis=1 until PPU D-17
++	 * Race-free zfp-wmm sequencing: keep mul_to_uni_dis=1 until PPU zfp-wmm
+ 	 * (PC 4878 safe trap) is armed; on disable, zero SDT 0x64 before
+-	 * disarming D-17 hooks.
++	 * disarming zfp-wmm hooks.
+ 	 */
+ 	(void)zx279133_np_wltbl_init_locked(eth, woe_hw, false, false);
+ 	(void)zx279133_np_wifi_woe_mode_sync_locked(eth, woe_hw);
 @@ -1261,6 +1265,15 @@
  		slot->vport = (u8)(ZX279133_WIFI_VPORT_BASE +
  				   (slot - &eth->wifi_slots[0]));
@@ -3970,6 +4087,17 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	unsigned int i;
 --- a/drivers/net/ethernet/zte/zx279133-qca-woe.c
 +++ b/drivers/net/ethernet/zte/zx279133-qca-woe.c
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * ZTE ZX279133 QCN9224 Stock Direct WOE backend (REO8 + TCL3/WBM4).
+- * Runs on unified mcode_intel.bin via D-18a (PC 10896..10935) & D-18b
+- * (Zone G PC 5640..5647 + Zone E2 PC 10936..11027 dual overlay), sharing D-17a/b and D-21 SDT 9 L2 bridge infrastructure.
++ * Runs on unified mcode_intel.bin via zfp-woe-qca-tx (PC 10896..10935) & zfp-woe-qca-rx
++ * (Zone G PC 5640..5647 + Zone E2 PC 10936..11027 dual overlay), sharing zfp-wmm and zfp-l2b-wifi SDT 9 L2 bridge infrastructure.
+  */
+ 
+ #include <linux/bitfield.h>
 @@ -1752,7 +1752,7 @@
  	sta->logical_ssid = logical_ssid;
  	sta->peer = *peer;
@@ -4043,6 +4171,33 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				continue;
  
  			flags = vinfo.flags &
+@@ -2693,7 +2699,7 @@
+ 	}
+ 
+ 	/*
+-	 * Pass B: allocate remaining D-13 v2 slots to local wired LAN bridges
++	 * Pass B: allocate remaining zfp-l2b slots to local wired LAN bridges
+ 	 * (has_pon = false, >= 2 wired LAN ports), including br-lan when PON is
+ 	 * unplugged/unregistered (Issue #59) or on pure Ethernet setups.
+ 	 */
+@@ -3078,7 +3084,7 @@
+ 
+ /*
+  * Must be called under rcu_read_lock(). Returns true when (br_dev, br_vid)
+- * belongs to a pure L2 bridge domain (either hardware-offloaded via D-13 v2
++ * belongs to a pure L2 bridge domain (either hardware-offloaded via zfp-l2b
+  * or software-bridged optical domain) with zero L3 host router termination on
+  * that bridge/VLAN, so FDB learn/ageing events on it never invalidate
+  * unrelated L3 flowtable entries.
+@@ -4479,7 +4485,7 @@
+ 
+ /*
+  * OEM MAC policers use independent source/destination binding ranges
+- * (0x414/0x814) and on multi_port_mode are serviced by D-14 (PC 7024..7031)
++ * (0x414/0x814) and on multi_port_mode are serviced by zfp-acl (PC 10808..10823)
+  * gated solely on SDT 1 BIT(26) (mac_global), independent of global SQM.
+  */
+ int zte_nppt_meter_mac_get(struct zte_nppt *np,
 @@ -4652,3 +4658,32 @@
  	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
  }
@@ -4111,6 +4266,24 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  };
  
  static DEFINE_MUTEX(zx279133_offload_instances_lock);
+@@ -696,7 +702,7 @@
+ 		if (spec->egress == ZX279133_FLOW_PORT_WAN && data->pon_tcont)
+ 			qid9 |= ((u16)(data->pon_tcont & GENMASK(5, 0))) << 3;
+ 		else if (spec->wifi_sqm_qos)
+-			/* SPR[16][24]=1 marks D-17b SQM->WMM QoS on Wi-Fi egress only */
++			/* SPR[16][24]=1 marks zfp-wmm SQM->WMM QoS on Wi-Fi egress only */
+ 			qid9 |= BIT(8);
+ 		fast[28] = qid9 & 0xff;
+ 		fast[29] |= (qid9 >> 8) & BIT(0);
+@@ -1552,7 +1558,7 @@
+ 			return -EOPNOTSUPP;
+ 		}
+ 		/*
+-		 * D-17b: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
++		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
+ 		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
+ 		 * Strictly gated off for wired LAN, PON WAN, and non-multi_port boards.
+ 		 */
 @@ -2213,7 +2219,7 @@
  	 */
  	if ((entry->lan_routed && spec.pppoe_sid) ||
@@ -4382,6 +4555,24 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	cancel_work_sync(&zx279133_ft_resync_work);
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -2718,7 +2718,7 @@
+ 	if (eth->has_pon_port) {
+ 		/*
+ 		 * Keep PON as the primary USCH/UOPC WAN port when any pure-L2
+-		 * PON optical bridge (D-13) is active, when no Ethernet L3 WAN
++		 * PON optical bridge (zfp-l2b) is active, when no Ethernet L3 WAN
+ 		 * is configured, or while PON is configured as an L3 WAN and
+ 		 * ADMIN UP (protecting O1..O4 ranging from Ethernet preemption).
+ 		 *
+@@ -3096,7 +3096,7 @@
+ 		/*
+ 		 * Program wan_proto_table + SPA attr 19 BIT(17) (iswanport) on
+ 		 * every unbridged Ethernet WAN port, including an Ethernet WAN
+-		 * coexisting with a D-13 optical L2 bridge (where USCH/UOPC
++		 * coexisting with a zfp-l2b optical L2 bridge (where USCH/UOPC
+ 		 * stays on PON) or a secondary Ethernet WAN in Dual-WAN.
+ 		 */
+ 		want_wan = test_bit(p, &eth->multi_wan_ports) &&
 @@ -3489,7 +3489,7 @@
  	return zx279133_spa_indirect_write(eth, 1, 0, start);
  }
@@ -4526,7 +4717,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
  	      ZX279132_PPU_PROLOG_SUB_PC &&
  	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
-@@ -4551,54 +4573,42 @@
+@@ -4551,77 +4573,71 @@
  	      (ZX279132_PPU_PROLOG_SUB_PC % 4U) == 0U &&
  	      (ZX279132_PPU_PROLOG_STUB_PC % 4U) == 0U &&
  	      ZX279132_PPU_PROLOG_STUB_PC +
@@ -4617,7 +4808,97 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  #define ZX279133_PPU_RX_HASH2_TUN_BLK_PC	8776U
  #define ZX279133_PPU_RX_HASH2_KEEP_BLK_PC	8880U
-@@ -4674,6 +4684,79 @@
+ #define ZX279133_PPU_PC8196_ORIG	ZX279133_PPU_BR_INSN(8197U, 8456U, 0x28c0U)
+ #define ZX279133_PPU_PC8196_HOOK	ZX279133_PPU_BR_INSN(8197U, 5272U, 0x28c0U)
+ #define ZX279133_PPU_PC8464_ORIG	ZX279133_PPU_BR_INSN(8465U, 8730U, 0x28c0U)
+-#define ZX279133_PPU_PC8464_HOOK	ZX279133_PPU_BR_INSN(8465U, 5284U, 0x28c0U)
++#define ZX279133_PPU_PC8464_HOOK	ZX279133_PPU_BR_INSN(8465U, 5282U, 0x28c0U)
+ #define ZX279133_PPU_PC8740_ORIG	ZX279133_PPU_BR_INSN(8741U, 8893U, 0x28c0U)
+-#define ZX279133_PPU_PC8740_HOOK	ZX279133_PPU_BR_INSN(8741U, 5294U, 0x28c0U)
++#define ZX279133_PPU_PC8740_HOOK	ZX279133_PPU_BR_INSN(8741U, 5293U, 0x28c0U)
+ #define ZX279133_PPU_PC8779_ORIG	ZX279133_PPU_BR_INSN(8813U, 8780U, 0x2860U)
+-#define ZX279133_PPU_PC8779_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_TUN_D04_PC, 8779U)
++#define ZX279133_PPU_PC8779_HOOK	ZX279133_PPU_JMP_INSN(ZFP_TUN_PC, 8779U)
+ #define ZX279133_PPU_PC8883_CLEAR_TUN	0x0107fa0008000522ULL
+ #define ZX279133_PPU_PC8883_KEEP_TUN	0x0107fe0002000520ULL
+ 
+ /*
+- * D-10 v2 @ PC 5272..5303 (32 slots in Zone G, hooks rx_hash @ 8196/8464/8740):
++ * zfp-esp @ PC 5272..5303 (32 slots in Zone G, hooks zfp-rss @ 8196/8464/8740):
+  * Role-inverted dual-stack IPsec ESP (IPPROTO_ESP = 50) symmetric RSS bounce.
+- * Relocating zero-CBR rx_hash (716 slots) to Zone E1 (8192..8907) while keeping
++ * Relocating zero-CBR zfp-rss (716 slots) to Zone E1 (8192..8907) while keeping
+  * this 32-slot `cbr != 50` discriminator in Zone G (< 8192) saves 768 golden
+  * slots. Sub0/Sub1 use SPR[16]; Sub2 uses SPR[2] to preserve live SPR[16] QID.
++ *
++ * Sub0 (PC 8196 <- OEM PC 1558) inherits SPR[6][23:16] = L3_off from OEM PC 131
++ * / PC 642. Sub1 (PC 8464 <- OEM PC 1893) and Sub2 (PC 8740 <- OEM PC 2216) are
++ * reached by non-TCP/UDP packets that bypassed PC 642 (SPR[6][23:16] == 0), so
++ * both prime SPR[6][23:16] = SPR[18][15:8] + SPR[20][23:16] before LD_PKT using
++ * the is_ipv6 branch as the 1-cycle RAW guard (also feeding zfp-tnl-rss).
+  */
+-static const u64 zx279133_esp_rss_ext_prog[ZX279133_PPU_ESP_D10_WORDS] = {
+-	/* Sub-block 0 @ PC 5272..5283 (caller: PC 8196 no_pc; scratch SPR[16]) */
++static const u64 zx279133_esp_rss_ext_prog[ZFP_ESP_WORDS] = {
++	/* Sub-block 0 @ PC 5272..5281 (caller: PC 8196 no_pc; scratch SPR[16]) */
+ 	0x01080a4c8a4ea860ULL, /* 5272: branch is_ipv6 -> 5277 : 5273 */
+ 	0x0704000028120520ULL, /* 5273: LD_PKT SPR[16] <- L3+9 (v4 proto) */
+ 	0x0000000000000000ULL, /* 5274: NOP (RAW guard) */
+@@ -4631,22 +4647,22 @@
+ 	0x0000000000000000ULL, /* 5278: NOP (RAW guard) */
+ 	0x0290a480000c2647ULL, /* 5279: cbr SPR[16]!=50 -> PC 5281 */
+ 	0x01080a5090138520ULL, /* 5280: JMP -> PC 8231 (v6 ESP hit) */
+-	0x01080a5110840520ULL, /* 5281: JMP -> PC 8456 (non-ESP miss) */
+-	0x0000000000000000ULL, /* 5282: pad */
+-	0x0000000000000000ULL, /* 5283: pad */
+-	/* Sub-block 1 @ PC 5284..5293 (caller: PC 8464 no_pc; scratch SPR[16]) */
+-	0x01080a528a54a860ULL, /* 5284: branch is_ipv6 -> 5289 : 5285 */
+-	0x0704000028120520ULL, /* 5285: LD_PKT SPR[16] <- L3+9 */
+-	0x0000000000000000ULL, /* 5286: NOP (RAW guard) */
+-	0x0290a480000da647ULL, /* 5287: cbr SPR[16]!=50 -> PC 5293 */
+-	0x01080a5490888520ULL, /* 5288: JMP -> PC 8465 (ESP hit) */
+-	0x07040000280c0520ULL, /* 5289: LD_PKT SPR[16] <- L3+6 */
+-	0x0000000000000000ULL, /* 5290: NOP (RAW guard) */
+-	0x0290a480000da647ULL, /* 5291: cbr SPR[16]!=50 -> PC 5293 */
+-	0x01080a5690888520ULL, /* 5292: JMP -> PC 8465 (ESP hit) */
+-	0x01080a57110d0520ULL, /* 5293: JMP -> PC 8730 (non-ESP miss) */
+-	/* Sub-block 2 @ PC 5294..5303 (caller: PC 8740 no_pc; MUST use SPR[2]!) */
+-	0x01080a578a59a860ULL, /* 5294: branch is_ipv6 -> 5299 : 5295 */
++	0x01080a5110840520ULL, /* 5281: JMP -> PC 8456 (non-ESP miss / zfp-tnl-rss Sub0) */
++	/* Sub-block 1 @ PC 5282..5292 (caller: PC 8464 no_pc; scratch SPR[16]) */
++	0x0601a092148000e7ULL, /* 5282: SPR[6][23:16] = SPR[18][15:8] + SPR[20][23:16] (L3_off) */
++	0x01080a520a542860ULL, /* 5283: branch is_ipv6 -> 5288 : 5284 (RAW guard) */
++	0x0704000028120520ULL, /* 5284: LD_PKT SPR[16] <- L3+9 */
++	0x0000000000000000ULL, /* 5285: NOP (RAW guard) */
++	0x0290a480000d8647ULL, /* 5286: cbr SPR[16]!=50 -> PC 5292 */
++	0x01080a5410888520ULL, /* 5287: JMP -> PC 8465 (ESP hit) */
++	0x07040000280c0520ULL, /* 5288: LD_PKT SPR[16] <- L3+6 */
++	0x0000000000000000ULL, /* 5289: NOP (RAW guard) */
++	0x0290a480000d8647ULL, /* 5290: cbr SPR[16]!=50 -> PC 5292 */
++	0x01080a5610888520ULL, /* 5291: JMP -> PC 8465 (ESP hit) */
++	0x01080a56910d0520ULL, /* 5292: JMP -> PC 8730 (non-ESP miss / zfp-tnl-rss Sub1) */
++	/* Sub-block 2 @ PC 5293..5303 (caller: PC 8740 no_pc; MUST use SPR[2]!) */
++	0x0601a092148000e7ULL, /* 5293: SPR[6][23:16] = SPR[18][15:8] + SPR[20][23:16] (L3_off) */
++	0x01080a578a59a860ULL, /* 5294: branch is_ipv6 -> 5299 : 5295 (RAW guard) */
+ 	0x0700800028120520ULL, /* 5295: LD_PKT SPR[2] <- L3+9 */
+ 	0x0000000000000000ULL, /* 5296: NOP (RAW guard) */
+ 	0x0290a410000ee647ULL, /* 5297: cbr SPR[2]!=50 -> PC 5303 */
+@@ -4655,11 +4671,11 @@
+ 	0x0000000000000000ULL, /* 5300: NOP (RAW guard) */
+ 	0x0290a410000ee647ULL, /* 5301: cbr SPR[2]!=50 -> PC 5303 */
+ 	0x01080a5b91128520ULL, /* 5302: JMP -> PC 8741 (ESP hit) */
+-	0x01080a5c17280520ULL, /* 5303: JMP -> PC 11856 (D-12 L3_UNFRAG) */
++	0x01080a5c17280520ULL, /* 5303: JMP -> PC 11856 (zfp-frag L3_UNFRAG / zfp-tnl-rss Sub2) */
+ };
+ 
+-/* D-12 @ PC 11856..11867 (Zone E2): unfragmented non-TCP/UDP/ESP L3 stamp -> PC 8903 */
+-static const u64 zx279133_l3_unfrag_d12_prog[ZX279133_PPU_TUN_D12_WORDS] = {
++/* zfp-frag @ PC 11856..11867 (Zone E2B): unfragmented non-TCP/UDP/ESP L3 stamp -> PC 8903 */
++static const u64 zx279133_l3_unfrag_d12_prog[ZFP_FRAG_WORDS] = {
+ 	0x0700800018600523ULL, /* 11856: LD_META SPR[2] <- meta[0x1860] */
+ 	0x0000000000000000ULL, /* 11857: NOP (RAW guard) */
+ 	0x0100ba0002000520ULL, /* 11858: MOVI SPR[2][29] <- 1 (L3_UNFRAG) */
+@@ -4674,6 +4690,79 @@
  	0x0000000000000000ULL, /* 11867: pad */
  };
  
@@ -4697,7 +4978,21 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  static int zx279133_ppu_check_idle_range(const struct firmware *fw,
  					 u32 start_pc, u32 words)
  {
-@@ -4719,19 +4802,53 @@
+@@ -4709,29 +4798,61 @@
+ 		if (programs[0].inst[4] != ZX279133_PPU_PC8196_ORIG ||
+ 		    programs[1].inst[4] != ZX279133_PPU_PC8464_ORIG ||
+ 		    programs[2].inst[4] != ZX279133_PPU_PC8740_ORIG ||
+-		    zx279133_ppu_check_idle_range(fw,
+-						  ZX279133_PPU_ESP_D10_PC,
+-						  ZX279133_PPU_ESP_D10_WORDS) ||
+-		    zx279133_ppu_check_idle_range(fw,
+-						  ZX279133_PPU_TUN_D12_PC,
+-						  ZX279133_PPU_TUN_D12_WORDS)) {
++		    zx279133_ppu_check_idle_range(fw, ZFP_ESP_PC,
++						  ZFP_ESP_WORDS) ||
++		    zx279133_ppu_check_idle_range(fw, ZFP_FRAG_PC,
++						  ZFP_FRAG_WORDS)) {
+ 			dev_warn(eth->dev,
  				 "RX hash ESP anchor mismatch; retaining TCP/UDP RSS only\n");
  			want_esp = false;
  		} else {
@@ -4744,8 +5039,8 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +				}
 +				esp_img[9] = ZX279133_PPU_JMP_INSN(
 +					ZFP_TNL_RSS_DISP_PC + 0U, ZFP_ESP_PC + 9U);
-+				esp_img[21] = ZX279133_PPU_JMP_INSN(
-+					ZFP_TNL_RSS_DISP_PC + 8U, ZFP_ESP_PC + 21U);
++				esp_img[20] = ZX279133_PPU_JMP_INSN(
++					ZFP_TNL_RSS_DISP_PC + 8U, ZFP_ESP_PC + 20U);
 +				esp_img[31] = ZX279133_PPU_JMP_INSN(
 +					ZFP_TNL_RSS_DISP_PC + 16U, ZFP_ESP_PC + 31U);
 +				WRITE_ONCE(eth->zfp_tnl_rss_active, true);
@@ -4758,7 +5053,23 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				if (ret)
  					return ret;
  			}
-@@ -5069,9 +5186,85 @@
+@@ -4930,7 +5051,7 @@
+ 		0x0000000000000000ULL, /* 8943: pad */
+ 	};
+ 	/*
+-	 * D-14 v2 @ PC 10808..10823 (Zone E2, hook PC 612 My-MAC==1: 622 -> 10808):
++	 * zfp-acl @ PC 10808..10823 (Zone E2, hook PC 612 My-MAC==1: 622 -> 10808):
+ 	 * Direct multi-port L3/PPPoE-only LAN ingress SMAC upload PLCR (CALL 2450).
+ 	 * Zero CBR and zero 0x533/0x30..0x33 -> native on ZX279133 & ZX279132.
+ 	 */
+@@ -5063,15 +5184,91 @@
+ 
+ 	for (i = 0; i < 4; i++)
+ 		block[i] = get_unaligned_be64(fw->data + 16 + (612 + i) * 8);
+-	/* PC 612: My-MAC==1 -> 10808 (D-14 v2 L3/PPPoE upload PLCR), no -> 613 */
++	/* PC 612: My-MAC==1 -> 10808 (zfp-acl L3/PPPoE upload PLCR), no -> 613 */
+ 	block[0] = ZX279133_PPU_BR_INSN(ZX279133_PPU_SG351_D14_V2_PC, 613U, 0x2840U);
+ 	ret = zx279133_ppu_hash_write(eth, 612, block);
  	if (ret)
  		return ret;
  
@@ -4845,7 +5156,138 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	ret = zx279133_ppu_hash_write(eth, 804, block);
  	if (ret)
  		return ret;
-@@ -7180,21 +7373,49 @@
+@@ -5131,21 +5328,21 @@
+ 	return zx279133_ppu_hash_write(eth, 840, block);
+ }
+ 
+-/* D-07 @ PC 10800..10807 (Zone E2, hooked at PC 2334 when NPU-SQM enabled) */
++/* zfp-sqm @ PC 10800..10807 (Zone E2, hooked at PC 2334 when NPU-SQM enabled) */
+ #define ZX279133_PPU_PC289_ORIG		0x029064efc0000020ULL
+ #define ZX279133_PPU_PC806_ORIG		0x029062e7c0036020ULL
+ #define ZX279133_PPU_PC2334_ORIG	0x050640e680008524ULL
+ #define ZX279133_PPU_PC2334_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_SQM_D07_PC, 2334U)
+ 
+ static const u64 zx279133_sqm_ext_prog[ZX279133_PPU_SQM_D07_WORDS] = {
+-	0x050640e680008524ULL, /* 10800: D-07: copy SPR[25][4:0] <- SPR[28][30:26], clr=1 */
+-	0x029048e7c0040000ULL, /* 10801: D-07: cbr SPR[28][31]==0 -> PC 2336 (<8192) */
+-	0x05064aee80000525ULL, /* 10802: D-07: copy SPR[25][10:5] <- SPR[29][31:26], clr=0 */
+-	0x0000000000000000ULL, /* 10803: D-07: NOP (RAW guard) */
+-	0x050656e7c0000520ULL, /* 10804: D-07: copy SPR[25][11] <- SPR[28][31] (=1), clr=0 */
+-	0x0108151b04908520ULL, /* 10805: D-07: branch -> PC 2337 */
+-	0x0000000000000000ULL, /* 10806: D-07: pad */
+-	0x0000000000000000ULL, /* 10807: D-07: pad */
++	0x050640e680008524ULL, /* 10800: zfp-sqm: copy SPR[25][4:0] <- SPR[28][30:26], clr=1 */
++	0x029048e7c0040000ULL, /* 10801: zfp-sqm: cbr SPR[28][31]==0 -> PC 2336 (<8192) */
++	0x05064aee80000525ULL, /* 10802: zfp-sqm: copy SPR[25][10:5] <- SPR[29][31:26], clr=0 */
++	0x0000000000000000ULL, /* 10803: zfp-sqm: NOP (RAW guard) */
++	0x050656e7c0000520ULL, /* 10804: zfp-sqm: copy SPR[25][11] <- SPR[28][31] (=1), clr=0 */
++	0x0108151b04908520ULL, /* 10805: zfp-sqm: branch -> PC 2337 */
++	0x0000000000000000ULL, /* 10806: zfp-sqm: pad */
++	0x0000000000000000ULL, /* 10807: zfp-sqm: pad */
+ };
+ 
+ static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
+@@ -5451,7 +5648,7 @@
+  *  - Zone G WOE_LOW_OVERLAY (PC 5640..5647, 8 words): 4 CBR-targeted REO trap
+  *    reason stubs + JMP -> 11005 (dead post-EOP PC 2172 tail retired).
+  *  - Zone E2 WOE_HIGH_OVERLAY (PC 10896..11027, 132 words, mutually-exclusive
+- *    with mt76): D-18a TCL3 TX (10896..10935, 40 words) + D-18b REO8 0-CPU RX
++ *    with mt76): zfp-woe-qca-tx TCL3 TX (10896..10935, 40 words) + zfp-woe-qca-rx REO8 0-CPU RX
+  *    fastpath & trap62 commit body (10936..11027, 92 words), 0 fastpath cycles.
+  */
+ #define ZX279133_PPU_PC4899_D18_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D18A_PC, 4899U)
+@@ -5542,7 +5739,7 @@
+ 		blk4840[i] = get_unaligned_be64(fw->data + 16 + (4840 + i) * 8);
+ 	}
+ 	blk1936[0] = ZX279133_PPU_PC1936_HOOK;
+-	/* Always arm D-15a first; WOE activates post-SPA in woe_mode_sync */
++	/* Always arm zfp-wifi-tx first; WOE activates post-SPA in woe_mode_sync */
+ 	blk4840[2] = ZX279133_PPU_PC4842_HOOK;
+ 
+ 	ret = zx279133_ppu_hash_write(eth, 1936, blk1936);
+@@ -5788,7 +5985,7 @@
+ 	/* Never touch PPU/SPA on non-Wi-Fi boards when WOE was never armed */
+ 	if (!woe_hw_active && !READ_ONCE(eth->wifi_woe_ppu_armed))
+ 		return 0;
+-	/* Never unhook PC 4842 into Intel WAV600 TX unless D-16 is loaded */
++	/* Never unhook PC 4842 into Intel WAV600 TX unless zfp-woe-mtk is loaded */
+ 	if (woe_hw_active && !eth->ppu_wifi_d16_loaded)
+ 		return -EOPNOTSUPP;
+ 
+@@ -5797,11 +5994,11 @@
+ 
+ 	if (woe_hw_active) {
+ 		/*
+-		 * Race-free enable: arm D-16 TX hooks (4899/4902 -> Zone E2),
++		 * Race-free enable: arm zfp-woe-mtk-tx hooks (4899/4902 -> Zone E2),
+ 		 * remap Q16 Wi-Fi traps (4799/4918/4956 -> Q11), route DUP[3]
+ 		 * 0x62 trap (4960) to clean punt stub 10876, force multi-port
+ 		 * post-Reorder WOE RX (4757) into PC 561, and point RX SPA
+-		 * entries (mem[49..54/50] -> Zone E2 D-16b entry) BEFORE
++		 * entries (mem[49..54/50] -> Zone E2 zfp-woe-mtk-rx entry) BEFORE
+ 		 * unhooking PC 4842. Roll back atomically on any mid-way error.
+ 		 */
+ 		ret = zx279133_ppu_patch_slot_locked(
+@@ -6266,7 +6463,7 @@
+ 	 * gnode[1] -> r32 (wifi_exist[31], mul_to_uni_dis[30], wmm_qos[28],
+ 	 * idm_q[13:9], staid_num[8:0]) and gnode[0] -> r33 (mtu[31:16],
+ 	 * r33[11:4]=0).
+-	 * Only clear mul_to_uni_dis (BIT(30)) when D-17c (PC 4878 safe trap)
++	 * Only clear mul_to_uni_dis (BIT(30)) when zfp-wmm (PC 4878 safe trap)
+ 	 * is loaded so SDT 0x6f misses punt cleanly to CPU instead of dropping.
+ 	 */
+ 	u32 r32 = 0U;
+@@ -6842,11 +7039,11 @@
+ 		}
+ 
+ 		/*
+-		 * D-07 extended PLCR-4K (2100..4095) sets fast[19] BIT(7)
++		 * zfp-sqm extended PLCR-4K (2100..4095) sets fast[19] BIT(7)
+ 		 * (SPR[28][31]) and fast[3][7:2] (SPR[29][31:26]). NOP the
+ 		 * unused OEM tunnel encap/decap branches at PC 289 (SPR[29][31]
+ 		 * -> PC 3200) and PC 806 (SPR[28][31] -> PC 3163) BEFORE
+-		 * arming D-07 so extended policer flows are never corrupted.
++		 * arming zfp-sqm so extended policer flows are never corrupted.
+ 		 */
+ 		blk288[1] = 0ULL;
+ 		wrote_288 = true;
+@@ -6869,7 +7066,7 @@
+ 		goto out_gate;
+ 	}
+ 
+-	/* Disarm path: unhook D-07 at PC 2334, drain, then restore PC 806/289. */
++	/* Disarm path: unhook zfp-sqm at PC 2334, drain, then restore PC 806/289. */
+ 	{
+ 		int r_sub;
+ 
+@@ -7035,7 +7232,7 @@
+ }
+ 
+ /*
+- * D-04 @ PC 11800..11855 (56 slots in Tail Zone B, dynamically hooked from
++ * zfp-tun @ PC 11800..11855 (56 slots in Zone E2B, dynamically hooked from
+  * PC 6635 when a running IFF_TUN | IFF_NO_PI device is bound via npu_tun):
+  * Zero-DDR-lookup dual-stack dynamic bit-tree Fake-IP hardware pre-filter.
+  * Preserves SPR[10] in scratch SPR[2], stamps meta[0x1860] BIT(30) on match,
+@@ -7062,7 +7259,7 @@
+ #define ZX279133_D13_EXT_EG_TAG_OUT_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 126U)
+ #define ZX279133_D13_EXT_EG_PUSH_OUT_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 137U)
+ 
+-/* D-13 v2 Base: PC 5356..5483 (128 words in Zone G, contiguous with Ext) */
++/* zfp-l2b Base: PC 5356..5483 (128 words in Zone G, contiguous with Ext) */
+ static const u64 zx279133_l2br_d13_tmpl[ZX279133_PPU_L2BR_D13_WORDS] = {
+ 	/*  5356 */ 0x01080a768ab52840ULL, 0x0290aa9600054401ULL, 0x01080ab60a77b220ULL, 0x0290aa7000054405ULL,
+ 	/*  5360 */ 0x0000000000000000ULL, 0x0290aa9400054442ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+@@ -7098,7 +7295,7 @@
+ 	/*  5480 */ 0x01080ab480b58520ULL, 0x0000000000000000ULL, 0x0290128c00144127ULL, 0x01080ab601300520ULL,
+ };
+ 
+-/* D-13 v2 Ext: PC 5484..5627 (144 words in Zone G, 0 gap after Base) */
++/* zfp-l2b Ext: PC 5484..5627 (144 words in Zone G, 0 gap after Base) */
+ static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
+ 	/*  5484 */ 0x0290ac9400012042ULL, 0x0290aa9400054402ULL, 0x01080ab78ab50520ULL, 0x0000000000000000ULL,
+ 	/*  5488 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+@@ -7180,27 +7377,55 @@
  #define ZX279133_PPU_PC921_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_B_PC, 921U)
  
  /*
@@ -4909,7 +5351,14 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  };
  
  /*
-@@ -7227,26 +7448,43 @@
+  * Zone G @ PC 5324..5355 (32 golden slots):
+  *  - 5324..5351: d20_uni57_tx (<60B zero-pad loop + 4B 0x0703 push + r15=5)
+- *  - 5352..5355: Stub C (CBR target from D-21b & JMP target from D-13 -> PC 924)
++ *  - 5352..5355: Stub C (CBR target from zfp-l2b-wifi & JMP target from zfp-l2b -> PC 924)
+  */
+ static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORDS +
+ 						 ZX279133_PPU_COMP_D20_STUB_C_WORDS] = {
+@@ -7227,26 +7452,43 @@
  	if (get_unaligned_be64(fw->data + 16 + 590 * 8) != ZX279133_PPU_PC590_ORIG ||
  	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
  	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
@@ -4957,7 +5406,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	for (i = 0; i < 4; i++)
  		blk[i] = get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
-@@ -7270,8 +7508,8 @@
+@@ -7270,13 +7512,13 @@
  		return ret;
  
  	dev_info(eth->dev,
@@ -4968,7 +5417,13 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	return 0;
  }
  
-@@ -7690,6 +7928,22 @@
+ /*
+- * D-13u split companion for untagged EPON <-> LAN L2 bridge (saving 12 golden
++ * zfp-l2b-epon split companion for untagged EPON <-> LAN L2 bridge (saving 12 golden
+  * slots over monolithic < 8192 placement):
+  *  - Ingress (d13u[0..11] @ Zone G PC 5628..5639, entered via CBR from PC 5361):
+  *    QinQ -> oem_607 (5482); untagged -> SDT 9 SA lookup -> ut_hit_<k>.
+@@ -7690,11 +7932,27 @@
  	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
  
  	if (arm) {
@@ -4991,7 +5446,22 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		if (arm_d13u) {
  			const u64 *d13u_eg =
  				&d13u_prog[ZX279133_PPU_L2BR_D13U_IN_WORDS];
-@@ -7748,6 +8002,15 @@
+ 
+-			/* Write split D-13u (5628..5639 & 11116..11123) before D-13. */
++			/* Write split zfp-l2b-epon (5628..5639 & 11116..11123) before zfp-l2b. */
+ 			for (i = 0; i < ZX279133_PPU_L2BR_D13U_IN_WORDS; i += 4) {
+ 				ret = zx279133_ppu_hash_write(
+ 					eth, ZX279133_PPU_L2BR_D13U_IN_PC + i,
+@@ -7719,7 +7977,7 @@
+ 					goto out_gate;
+ 			}
+ 		}
+-		/* Contiguous D-13 v2 Base + Ext @ PC 5356..5627 (Ext first, then Base). */
++		/* Contiguous zfp-l2b Base + Ext @ PC 5356..5627 (Ext first, then Base). */
+ 		for (i = ZX279133_PPU_L2BR_D13_WORDS; i < total_words; i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+ 				eth, ZX279133_PPU_L2BR_D13_PC + i, &prog[i]);
+@@ -7748,6 +8006,15 @@
  		WRITE_ONCE(eth->ppu_l2br_d21_active, arm_d21);
  		WRITE_ONCE(eth->ppu_l2br_d13u_active, arm_d13u);
  		WRITE_ONCE(eth->ppu_l2br_ext_active, true);
@@ -5007,7 +5477,16 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	}
  
  out_gate:
-@@ -8283,6 +8546,9 @@
+@@ -7973,7 +8240,7 @@
+ 	}
+ 
+ 	/* Disarm PC 8779 and drain in-flight PPU microthreads before rewriting
+-	 * PC 11800..11855 (D-04) so live packets never fetch half-written code.
++	 * PC 11800..11855 (zfp-tun) so live packets never fetch half-written code.
+ 	 */
+ 	if (blk[3] != ZX279133_PPU_PC8779_ORIG) {
+ 		blk[3] = ZX279133_PPU_PC8779_ORIG;
+@@ -8283,6 +8550,9 @@
  	WRITE_ONCE(eth->rx_hash_active, false);
  	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
  	WRITE_ONCE(eth->rx_hash_esp_active, false);
@@ -5017,7 +5496,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	WRITE_ONCE(eth->ppu_tun_ext_active, false);
  	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
  	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
-@@ -8325,6 +8591,12 @@
+@@ -8325,6 +8595,12 @@
  		return -ESTALE;
  	}
  	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
@@ -5030,7 +5509,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (eth->is_zx279132) {
  		u64 *img = kvcalloc(first, sizeof(*img), GFP_KERNEL);
-@@ -8584,6 +8856,9 @@
+@@ -8584,6 +8860,9 @@
  	WRITE_ONCE(eth->rx_hash_active, false);
  	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
  	WRITE_ONCE(eth->rx_hash_esp_active, false);
@@ -5040,7 +5519,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  }
  
  static const u32 zx279133_spa_tpid_values[] = {
-@@ -8858,7 +9133,7 @@
+@@ -8858,7 +9137,7 @@
  	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
  	if (!eth->is_zx279132)
  		writel((eth->nppu_late_saved[1] & ~ZX279133_GLB_OAM_MASK) |
@@ -5049,7 +5528,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					       ZX279133_GLB_OAM_VALUE),
  		       eth->base + ZX279133_GLB_OAM_EN);
  	eth->nppu_late_prepared = true;
-@@ -9012,8 +9287,8 @@
+@@ -9012,8 +9291,8 @@
  	dev_info(eth->dev, "NP init: MF port PPU setup done\n");
  
  	if (eth->multi_port_mode) {
@@ -5060,3 +5539,47 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	} else {
  		dev_info(eth->dev, "NP init: LAN port bring-up begin\n");
  		ret = zx279133_lan_port_bringup(eth);
+--- a/drivers/net/ethernet/zte/zx279133-idm.c
++++ b/drivers/net/ethernet/zte/zx279133-idm.c
+@@ -1554,7 +1554,7 @@
+ 					atomic64_inc(&eth->wifi_q16_23_rx_packets);
+ 
+ 				/*
+-				 * D-16b WOE RX punt traps carry DDR physical
++				 * zfp-woe-mtk-rx WOE RX punt traps carry DDR physical
+ 				 * pointers to MT7916 RX buffers (0x62/0x63,
+ 				 * word1 BIT(29), or Queue 15 13B low-power RX_DMAD).
+ 				 * Strictly gated on woe_active so non-Wi-Fi boards
+--- a/drivers/net/ethernet/zte/zx279133-meter.c
++++ b/drivers/net/ethernet/zte/zx279133-meter.c
+@@ -3,7 +3,7 @@
+  * Managed PLCR leases:
+  *   - 32 legacy 5-bit fast[19] buckets (PLCR 192..223)
+  *   - 64 per-MAC upstream/downstream buckets (PLCR 0x414..0x433 & 0x814..0x833)
+- *   - 1,996 extended 12-bit PLCR-4K buckets (PLCR 2100..4095 via D-07 at
++ *   - 1,996 extended 12-bit PLCR-4K buckets (PLCR 2100..4095 via zfp-sqm at
+  *     PC 10800..10807, 100% disjoint from MAC buckets) = 2,028 flow buckets
+  *   - 128-profile shared pool with logarithmic mantissa quantization under load
+  */
+--- a/drivers/net/ethernet/zte/zx279133-policy.h
++++ b/drivers/net/ethernet/zte/zx279133-policy.h
+@@ -79,7 +79,7 @@
+ }
+ 
+ /*
+- * D-07 (PC 10800..10807) zero-DDR-read PLCR-4K encoding across ALL 4 fastpath
++ * zfp-sqm (PC 10800..10807) zero-DDR-read PLCR-4K encoding across ALL 4 fastpath
+  * formats (Switch IPv4, Direct/PON IPv4, PPPoE full SDT14, 1/2-Pass IPv6):
+  *   - Legacy bucket 0..31 (PLCR 192..223): fast[19] BIT(7)=0, [6:2]=bucket
+  *   - Extended bucket >= 96 (PLCR 2100..4095, off11 = plcr_id - 2048):
+--- a/drivers/net/ethernet/zte/zx279133-woe.c
++++ b/drivers/net/ethernet/zte/zx279133-woe.c
+@@ -456,7 +456,7 @@
+ 	/*
+ 	 * OEM np.ko:woeRxSetupMT7915 (0x1c0dc): keep BIT(1) rxd_swap_en |
+ 	 * BIT(0) dmad_swap_en enabled so RXQM byte-swaps MT7916 LE 16B RXDMAD
+-	 * and 80B RXD into BE32 PPU SRAM 0x1902..0x1971 (preventing D-16b
++	 * and 80B RXD into BE32 PPU SRAM 0x1902..0x1971 (preventing zfp-woe-mtk-rx
+ 	 * PC 7304 trap62 reason=0x17 on PKT_TYPE_NORMAL).
+ 	 */
+ 	writel(ZTE_WOE_RX_SWAP_DEFAULT, w->base + ZX133_WOE_RX_BITMAP_EN);
