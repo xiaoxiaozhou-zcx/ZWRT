@@ -84,19 +84,12 @@ jobs:
           rm -f package/utils/ucode/patches/100-*.patch package/utils/ucode/patches/12*.patch
           echo "stale patches removed"
 
-      - name: Bump Tailscale to 1.104.7 with Go 1.27 (security fix)
+      - name: Verify Tailscale 1.104.7 / Go 1.27 in feeds
         working-directory: /mnt/zwrt
         run: |
-          cp -r feeds/packages/lang/golang/golang1.26 feeds/packages/lang/golang/golang1.27
-          sed -i 's/golang1\.26/golang1.27/g' feeds/packages/lang/golang/golang1.27/Makefile
-          sed -i 's/^GO_VERSION_MAJOR_MINOR:=1.26/GO_VERSION_MAJOR_MINOR:=1.27/' feeds/packages/lang/golang/golang1.27/Makefile
-          sed -i 's/^PKG_HASH:=4f668a32fbfc1132e6a881fb968c2f1dada631492a339211735fbb255a42602d/PKG_HASH:=73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099/' feeds/packages/lang/golang/golang1.27/Makefile
-          ln -sf /mnt/zwrt/feeds/packages/lang/golang/golang1.27 package/feeds/packages/golang1.27
-          sed -i 's/^GO_DEFAULT_VERSION:=1.26/GO_DEFAULT_VERSION:=1.27/' feeds/packages/lang/golang/golang-values.mk
-          sed -i 's/^PKG_VERSION:=1.98.3/PKG_VERSION:=1.104.7/' feeds/packages/net/tailscale/Makefile
-          sed -i 's/^PKG_HASH:=9283ddbbf0a21ad37c725e09ac302aa96b37f00ca4b4142c00519cf983de0aa1/PKG_HASH:=fa1c922b33d0f6db6b073800d7a62fa84081323d247b21547c63a98ed7ecac14/' feeds/packages/net/tailscale/Makefile
-          sed -i 's|PKG_BUILD_DEPENDS:=golang/host|PKG_BUILD_DEPENDS:=golang1.27/host|' feeds/packages/net/tailscale/Makefile
-          grep -E '^PKG_VERSION|^PKG_HASH' feeds/packages/net/tailscale/Makefile | head -2
+          grep -q '^PKG_VERSION:=1.104.7' feeds/packages/net/tailscale/Makefile
+          grep -q '^GO_DEFAULT_VERSION:=1.27' feeds/packages/lang/golang/golang-values.mk
+          echo "feeds already carry Tailscale 1.104.7 with Go 1.27"
 
       - name: Configure (SG350H + dual-WAN + plugins)
         working-directory: /mnt/zwrt
