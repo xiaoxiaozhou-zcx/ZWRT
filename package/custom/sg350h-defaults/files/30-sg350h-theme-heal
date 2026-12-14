@@ -1,0 +1,16 @@
+#!/bin/sh
+# If the configured LuCI theme is no longer installed, fall back to Design.
+cur="$(uci -q get luci.main.mediaurlbase)"
+case "$cur" in
+	/luci-static/*) ;;
+	*) exit 0 ;;
+esac
+name="${cur#/luci-static/}"
+[ -d "/www/luci-static/$name" ] && exit 0
+if [ -d /www/luci-static/design ]; then
+	uci -q set luci.main.mediaurlbase=/luci-static/design
+else
+	uci -q set luci.main.mediaurlbase=/luci-static/bootstrap
+fi
+uci -q commit luci
+exit 0
