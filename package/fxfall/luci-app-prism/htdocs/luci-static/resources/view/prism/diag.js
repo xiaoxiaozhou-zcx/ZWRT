@@ -78,7 +78,7 @@ return view.extend({
 			var targetLabel = coreTypeDisplay(targetCt);
 			var statusLine = E('p', { 'class': 'spinning', 'style': 'line-height:1.6;' },
 				_('正在查询 ') + targetLabel + _(' 版本清单并建立下载连接…'));
-			ui.showModal(_('在线下载核心组件 (') + targetLabel + ')', [ statusLine ]);
+			ui.showModal(_('在线下载核心组件 (') + targetLabel + ')', [ statusLine ], 'cbi-modal');
 
 			var stageLabels = {
 				checking: _('正在查询远端构建版本清单…'),
@@ -252,6 +252,7 @@ return view.extend({
 						E('td', { 'class': 'td left' }, E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;' }, [
 							targetSelect,
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -285,6 +286,7 @@ return view.extend({
 								}
 							}, _('检测目标核心更新')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-action',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -312,6 +314,7 @@ return view.extend({
 								}
 							}, _('在线下载目标核心')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -320,6 +323,7 @@ return view.extend({
 								}
 							}, _('上传本地核心 (自动识别双核)')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -345,6 +349,7 @@ return view.extend({
 								}
 							}, _('更新控制面板 UI')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -364,6 +369,7 @@ return view.extend({
 								}
 							}, _('同步预留内存')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-negative',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -478,6 +484,7 @@ return view.extend({
 				]),
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-neutral',
 						'click': function(ev) {
 							ev.preventDefault();
@@ -491,6 +498,7 @@ return view.extend({
 						}
 					}, _('刷新日志')),
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-negative',
 						'click': function(ev) {
 							ev.preventDefault();
@@ -517,6 +525,7 @@ return view.extend({
 				E('span', {}, _('汇总进程、策略路由表、nftables 集合、黑白名单计数及 NPU / SEC 硬件加速状态。')),
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-action',
 						'click': function(ev) {
 							ev.preventDefault();
@@ -530,6 +539,7 @@ return view.extend({
 						}
 					}, _('重新采集诊断快照')),
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-neutral',
 						'click': function(ev) {
 							ev.preventDefault();

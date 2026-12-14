@@ -289,6 +289,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-actions' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							var btn = ev.currentTarget;
@@ -303,6 +304,7 @@ return view.extend({
 						}
 					}, _('Fill Empty Fields from Factory')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var btn = ev.currentTarget;

@@ -275,6 +275,7 @@ return view.extend({
 					dirSelect,
 					searchInput,
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var b = ev.currentTarget;
@@ -296,6 +297,7 @@ return view.extend({
 					E('div', { 'class': 'zpon-card-sub' }, _('Recent OMCI / OAM provisioning and state transition events'))
 				]),
 				E('button', {
+					'type': 'button',
 					'class': 'zpon-btn',
 					'click': function(ev) {
 						var b = ev.currentTarget;
@@ -340,6 +342,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw parameter tags partition containing SN, MAC, and TAGH0201 factory fields.'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'backup-param', 'zte-pon-mtd-param.bin', _('Factory parameter backup'));
@@ -352,6 +355,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration partition (SG350H GN25L95_datas or F7005MV3 usercfg/parameter tags).'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'backup-calib', 'zte-pon-mtd-calib.bin', _('BOSA calibration backup'));
@@ -364,6 +368,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Collect PON telemetry, OMCI captures, NPU status, and redacted system logs (.tar.gz).'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', _('Diagnostic bundle'));
@@ -385,6 +390,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-toolbar' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var b = ev.currentTarget;
@@ -401,6 +407,7 @@ return view.extend({
 						}
 					}, _('Load Registers')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() {
 							if (!self.regsText)

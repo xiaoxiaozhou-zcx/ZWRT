@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -18,38 +19,143 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "flowproxy_npu.h"
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
 
-#define MAX_RULES 1024
-#define MAX_IPS 256
-#define MAX_CACHE 8192
-#define MAX_CHILDREN 32
-#define UDP_BUF_SIZE 4096
-#define DNS_MAX_MSG 65535
-#define CACHE "/tmp/flowproxy/domain-cache"
-#define READY "/tmp/flowproxy/dns.ready"
+#define MAX_RULES		2048
+#define SUFFIX_HASH_BUCKETS	4096U
+#define SUFFIX_HASH_MASK	(SUFFIX_HASH_BUCKETS - 1U)
+#define MAX_IPS			128
+#define MAX_CACHE		8192
+#define MAX_CHILDREN		8
+#define MAX_UDP_TX		64
+#define NFT_DEDUP_SLOTS		1024U
+#define UDP_BUF_SIZE		4096
+#define DNS_MAX_MSG		65535
+#define UDP_TX_TIMEOUT_MS	2200LL
+
+#define CACHE_PATH		"/tmp/flowproxy/domain-cache"
+#define READY_PATH		"/tmp/flowproxy/dns.ready"
+#define STATS_FALLBACK_PATH	"/tmp/flowproxy/dns-stats.txt"
+
 #ifndef NFT_BIN
-#define NFT_BIN "/usr/sbin/nft"
+#define NFT_BIN			"/usr/sbin/nft"
 #endif
 
+static const char *get_cache_path(void)
+{
+	const char *e = getenv("FP_CACHE_PATH");
+	return (e && *e) ? e : CACHE_PATH;
+}
+
+static const char *get_ready_path(void)
+{
+	const char *e = getenv("FP_READY_PATH");
+	return (e && *e) ? e : READY_PATH;
+}
+
+static const char *get_nft_bin(void)
+{
+	const char *e = getenv("FP_NFT_BIN");
+	return (e && *e) ? e : NFT_BIN;
+}
+
+struct endpoint {
+	struct sockaddr_storage ss;
+	socklen_t               slen;
+	int                     af;
+};
+
+struct suffix_slot {
+	uint64_t hash64;
+	uint16_t rule_idx;
+	uint16_t len;
+};
+
 struct config {
-	struct sockaddr_in upstream, direct, listen;
-	char suffix[MAX_RULES][254];
-	char keyword[MAX_RULES][254];
-	size_t ns, nk;
+	struct endpoint    upstream;
+	struct endpoint    direct;
+	struct sockaddr_in listen;
+	int                domain_direct;
+	int                aaaa_filter;
+	int                adblock_enabled;
+	int                adblock_zero_ip; /* 0 = NXDOMAIN, 1 = 0.0.0.0 / :: */
+	int                seddr_enabled;
+	int                ipv6_set;
+	char               suffix[MAX_RULES][254];
+	char               keyword[MAX_RULES][254];
+	size_t             ns;
+	size_t             nk;
+	struct suffix_slot suffix_ht[SUFFIX_HASH_BUCKETS];
 };
 
 struct record {
-	char host[254];
-	char ip[INET_ADDRSTRLEN];
+	char     host[254];
+	char     ip[INET6_ADDRSTRLEN];
+	int      af;
 	uint64_t expiry;
 };
 
 struct answer {
-	char ip[INET_ADDRSTRLEN];
+	int      af;
+	uint8_t  raw[16];
+	char     ip[INET6_ADDRSTRLEN];
 	uint32_t ttl;
+};
+
+struct nft_dedup_slot {
+	int      af;
+	uint8_t  raw[16];
+	int64_t  valid_until_sec;
+};
+
+struct ab_runtime {
+	struct fp_seddr_handle seddr;
+	int                    has_seddr;
+	int                    tmp_fd;
+	void                  *tmp_map;
+	size_t                 tmp_size;
+	time_t                 tmp_mtime;
+	time_t                 last_tmp_check;
+	uint64_t               local_queries;
+	uint64_t               local_ab_hits;
+	uint64_t               local_direct_hits;
+	uint64_t               local_aaaa_filtered;
+	time_t                 last_stats_flush;
+};
+
+struct udp_tx {
+	int                active;
+	int                up_fd;
+	int                is_direct;
+	uint16_t           client_txid;
+	uint16_t           up_txid;
+	uint16_t           qtype;
+	long long          deadline_ms;
+	struct sockaddr_in client_addr;
+	socklen_t          client_len;
+	char               qname[254];
+	size_t             qlen;
+	unsigned char      qbuf[UDP_BUF_SIZE];
+};
+
+static struct nft_dedup_slot g_nft_dedup[NFT_DEDUP_SLOTS];
+
+/* Built-in high-traffic CN & dual-stack roots preserved in smart aaaa_filter mode */
+static const char * const g_builtin_aaaa_roots[] = {
+	"cn", "xn--fiqs8s", "xn--fiqz9s",
+	"bilibili.com", "hdslb.com", "bilivideo.com",
+	"qq.com", "myqcloud.com", "gtimg.cn", "wechat.com",
+	"aliyun.com", "aliyuncs.com", "alicdn.com", "taobao.com", "tmall.com",
+	"jd.com", "360buyimg.com",
+	"baidu.com", "bdstatic.com",
+	"163.com", "126.net",
+	"douyin.com", "toutiao.com", "bytetos.com", "byteimg.com",
+	"apple.com", "icloud.com", "cdn-apple.com", "mzstatic.com",
+	"microsoft.com", "office.com", "office365.com", "live.com", "msftconnecttest.com"
 };
 
 static void set_cloexec(int fd)
@@ -61,20 +167,34 @@ static void set_cloexec(int fd)
 	}
 }
 
-static int open_socket(int type)
+static int open_socket_af(int af, int type)
 {
 #ifdef SOCK_CLOEXEC
-	return socket(AF_INET, type | SOCK_CLOEXEC, 0);
+	return socket(af, type | SOCK_CLOEXEC, 0);
 #else
-	int s = socket(AF_INET, type, 0);
+	int s = socket(af, type, 0);
 	set_cloexec(s);
 	return s;
 #endif
 }
 
+static long long mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static int64_t mono_sec(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec;
+}
+
 static uint16_t be16(const unsigned char *p)
 {
-	return ((uint16_t)p[0] << 8) | p[1];
+	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
 
 static uint32_t be32(const unsigned char *p)
@@ -82,12 +202,52 @@ static uint32_t be32(const unsigned char *p)
 	return ((uint32_t)be16(p) << 16) | be16(p + 2);
 }
 
-static int addr(struct sockaddr_in *a, const char *ip, unsigned port)
+static int parse_addr_v4(struct sockaddr_in *a, const char *ip, unsigned port)
 {
 	memset(a, 0, sizeof(*a));
 	a->sin_family = AF_INET;
 	a->sin_port = htons((uint16_t)port);
 	return port > 0 && port <= 65535 && inet_pton(AF_INET, ip, &a->sin_addr) == 1;
+}
+
+static int parse_endpoint(struct endpoint *ep, const char *ip, unsigned port)
+{
+	if (port == 0 || port > 65535)
+		return 0;
+	memset(ep, 0, sizeof(*ep));
+
+	struct sockaddr_in *v4 = (struct sockaddr_in *)&ep->ss;
+	if (inet_pton(AF_INET, ip, &v4->sin_addr) == 1) {
+		v4->sin_family = AF_INET;
+		v4->sin_port = htons((uint16_t)port);
+		ep->slen = (socklen_t)sizeof(*v4);
+		ep->af = AF_INET;
+		return 1;
+	}
+
+	char clean[INET6_ADDRSTRLEN + 8];
+	size_t n = strlen(ip);
+	if (n >= sizeof(clean))
+		return 0;
+	if (n >= 2 && ip[0] == '[' && ip[n - 1] == ']') {
+		memcpy(clean, ip + 1, n - 2);
+		clean[n - 2] = '\0';
+	} else {
+		memcpy(clean, ip, n + 1);
+	}
+	char *pct = strchr(clean, '%');
+	if (pct)
+		*pct = '\0';
+
+	struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&ep->ss;
+	if (inet_pton(AF_INET6, clean, &v6->sin6_addr) == 1) {
+		v6->sin6_family = AF_INET6;
+		v6->sin6_port = htons((uint16_t)port);
+		ep->slen = (socklen_t)sizeof(*v6);
+		ep->af = AF_INET6;
+		return 1;
+	}
+	return 0;
 }
 
 static int valid_host(const char *s)
@@ -116,44 +276,87 @@ static int valid_keyword(const char *s)
 	return 1;
 }
 
+static void suffix_ht_add(struct config *c, uint16_t rule_idx)
+{
+	const char *s = c->suffix[rule_idx];
+	size_t len = strlen(s);
+	uint64_t h = fp_fnv1a64_lower(s, len);
+	uint32_t idx = (uint32_t)h & SUFFIX_HASH_MASK;
+
+	for (uint32_t step = 0; step < SUFFIX_HASH_BUCKETS; step++) {
+		struct suffix_slot *sl = &c->suffix_ht[idx];
+		if (sl->hash64 == 0ULL) {
+			sl->hash64 = h;
+			sl->rule_idx = rule_idx;
+			sl->len = (uint16_t)len;
+			return;
+		}
+		if (sl->hash64 == h && sl->len == len &&
+		    !strcmp(c->suffix[sl->rule_idx], s))
+			return;
+		idx = (idx + 1U) & SUFFIX_HASH_MASK;
+	}
+}
+
+static int endpoint_loops_to_listen(const struct endpoint *ep, const struct sockaddr_in *listen_v4)
+{
+	if (ep->af == AF_INET) {
+		const struct sockaddr_in *v4 = (const struct sockaddr_in *)&ep->ss;
+		return v4->sin_addr.s_addr == listen_v4->sin_addr.s_addr &&
+		       v4->sin_port == listen_v4->sin_port;
+	}
+	if (ep->af == AF_INET6) {
+		const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&ep->ss;
+		return IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr) &&
+		       v6->sin6_port == listen_v4->sin_port;
+	}
+	return 0;
+}
+
 static int load_config(const char *path, struct config *c)
 {
 	memset(c, 0, sizeof(*c));
-	addr(&c->listen, "127.0.0.1", 5533);
+	parse_addr_v4(&c->listen, "127.0.0.1", 5533);
+	c->domain_direct = -1;
+	c->seddr_enabled = 1;
 
 	FILE *f = fopen(path, "r");
 	if (!f)
 		return -1;
 	set_cloexec(fileno(f));
 
-	char line[1024], type[32], value[300], extra[2];
+	char line[1024], type[48], value[300], extra[2];
 	unsigned port = 0;
 	int up = 0, direct = 0, bad = 0;
 
 	while (fgets(line, sizeof(line), f)) {
 		if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
 			continue;
-		if (sscanf(line, "%31s", type) != 1) {
-			bad = 1;
-			break;
-		}
-		if (!strcmp(type, "upstream") || !strcmp(type, "direct") || !strcmp(type, "listen")) {
-			if (sscanf(line, "%31s %299s %u %1s", type, value, &port, extra) != 3) {
+		if (sscanf(line, "%47s", type) != 1)
+			continue;
+
+		if (!strcmp(type, "listen")) {
+			if (sscanf(line, "%47s %299s %u %1s", type, value, &port, extra) != 3 ||
+			    !parse_addr_v4(&c->listen, value, port)) {
 				bad = 1;
 				break;
 			}
-			struct sockaddr_in *a = !strcmp(type, "upstream") ? &c->upstream :
-			                        !strcmp(type, "direct") ? &c->direct : &c->listen;
-			if (!addr(a, value, port)) {
+		} else if (!strcmp(type, "upstream") || !strcmp(type, "direct")) {
+			if (sscanf(line, "%47s %299s %u %1s", type, value, &port, extra) != 3) {
+				bad = 1;
+				break;
+			}
+			struct endpoint *ep = !strcmp(type, "upstream") ? &c->upstream : &c->direct;
+			if (!parse_endpoint(ep, value, port)) {
 				bad = 1;
 				break;
 			}
 			if (!strcmp(type, "upstream"))
 				up = 1;
-			if (!strcmp(type, "direct"))
+			else
 				direct = 1;
 		} else if (!strcmp(type, "suffix") || !strcmp(type, "keyword")) {
-			if (sscanf(line, "%31s %299s %1s", type, value, extra) != 2 ||
+			if (sscanf(line, "%47s %299s %1s", type, value, extra) != 2 ||
 			    (!strcmp(type, "suffix") ? !valid_host(value) : !valid_keyword(value))) {
 				bad = 1;
 				break;
@@ -165,13 +368,46 @@ static int load_config(const char *path, struct config *c)
 					bad = 1;
 					break;
 				}
-				strcpy(c->suffix[c->ns++], value);
+				uint16_t idx = (uint16_t)c->ns++;
+				strcpy(c->suffix[idx], value);
+				suffix_ht_add(c, idx);
 			} else {
 				if (c->nk >= MAX_RULES) {
 					bad = 1;
 					break;
 				}
 				strcpy(c->keyword[c->nk++], value);
+			}
+		} else if (!strcmp(type, "domain_direct") || !strcmp(type, "aaaa_filter") ||
+			   !strcmp(type, "adblock") || !strcmp(type, "seddr") ||
+			   !strcmp(type, "ipv6_set")) {
+			unsigned flag = 0;
+			if (sscanf(line, "%47s %u %1s", type, &flag, extra) != 2 || flag > 1U) {
+				bad = 1;
+				break;
+			}
+			if (!strcmp(type, "domain_direct"))
+				c->domain_direct = (int)flag;
+			else if (!strcmp(type, "aaaa_filter"))
+				c->aaaa_filter = (int)flag;
+			else if (!strcmp(type, "adblock"))
+				c->adblock_enabled = (int)flag;
+			else if (!strcmp(type, "seddr"))
+				c->seddr_enabled = (int)flag;
+			else if (!strcmp(type, "ipv6_set"))
+				c->ipv6_set = (int)flag;
+		} else if (!strcmp(type, "adblock_response")) {
+			if (sscanf(line, "%47s %299s %1s", type, value, extra) != 2) {
+				bad = 1;
+				break;
+			}
+			if (!strcmp(value, "zero_ip"))
+				c->adblock_zero_ip = 1;
+			else if (!strcmp(value, "nxdomain"))
+				c->adblock_zero_ip = 0;
+			else {
+				bad = 1;
+				break;
 			}
 		} else {
 			bad = 1;
@@ -180,26 +416,52 @@ static int load_config(const char *path, struct config *c)
 	}
 	fclose(f);
 
-	/* Listening on loopback only. Never permit upstream/direct to loop back here. */
+	if (c->domain_direct < 0)
+		c->domain_direct = (c->ns > 0 || c->nk > 0) ? 1 : 0;
+
 	if (ntohl(c->listen.sin_addr.s_addr) != INADDR_LOOPBACK ||
-	    (c->upstream.sin_addr.s_addr == c->listen.sin_addr.s_addr &&
-	     c->upstream.sin_port == c->listen.sin_port) ||
-	    (c->direct.sin_addr.s_addr == c->listen.sin_addr.s_addr &&
-	     c->direct.sin_port == c->listen.sin_port))
+	    endpoint_loops_to_listen(&c->upstream, &c->listen) ||
+	    endpoint_loops_to_listen(&c->direct, &c->listen))
 		bad = 1;
 
 	return (!bad && up && direct) ? 0 : -1;
 }
 
-static int matches(const struct config *c, const char *host)
+/* O(1) label-walk suffix hash match + keyword scan */
+static int matches_direct(const struct config *c, const char *host)
 {
+	if (!c->domain_direct)
+		return 0;
 	size_t n = strlen(host);
-	for (size_t i = 0; i < c->ns; i++) {
-		size_t m = strlen(c->suffix[i]);
-		if (n >= m && !strcmp(host + n - m, c->suffix[i]) &&
-		    (n == m || host[n - m - 1] == '.'))
-			return 1;
+	if (!n)
+		return 0;
+
+	if (c->ns > 0) {
+		const char *cur = host;
+		size_t cur_len = n;
+		for (;;) {
+			uint64_t h = fp_fnv1a64_lower(cur, cur_len);
+			uint32_t idx = (uint32_t)h & SUFFIX_HASH_MASK;
+			for (uint32_t step = 0; step < SUFFIX_HASH_BUCKETS; step++) {
+				const struct suffix_slot *sl = &c->suffix_ht[idx];
+				if (sl->hash64 == 0ULL)
+					break;
+				if (sl->hash64 == h && sl->len == cur_len &&
+				    !strncmp(c->suffix[sl->rule_idx], cur, cur_len))
+					return 1;
+				idx = (idx + 1U) & SUFFIX_HASH_MASK;
+			}
+			const char *dot = memchr(cur, '.', cur_len);
+			if (!dot)
+				break;
+			size_t adv = (size_t)(dot - cur) + 1U;
+			if (adv >= cur_len)
+				break;
+			cur += adv;
+			cur_len -= adv;
+		}
 	}
+
 	for (size_t i = 0; i < c->nk; i++) {
 		if (strstr(host, c->keyword[i]))
 			return 1;
@@ -207,7 +469,201 @@ static int matches(const struct config *c, const char *host)
 	return 0;
 }
 
-/* DNS compression is bounded independently of packet length to reject pointer loops. */
+/* Built-in domestic dual-stack suffix check for smart aaaa_filter mode (G-050) */
+static int matches_builtin_aaaa_keep(const char *host)
+{
+	size_t n = strlen(host);
+	for (size_t i = 0; i < sizeof(g_builtin_aaaa_roots) / sizeof(g_builtin_aaaa_roots[0]); i++) {
+		const char *root = g_builtin_aaaa_roots[i];
+		size_t m = strlen(root);
+		if (n >= m && !strcmp(host + n - m, root) &&
+		    (n == m || host[n - m - 1] == '.'))
+			return 1;
+	}
+	return 0;
+}
+
+/* =========================================================================
+ * SE-DDR & tmpfs AdBlock Runtime Attachment
+ * ========================================================================= */
+
+static void ab_runtime_close_tmp(struct ab_runtime *ab)
+{
+	if (ab->tmp_map && ab->tmp_map != MAP_FAILED)
+		munmap(ab->tmp_map, ab->tmp_size);
+	if (ab->tmp_fd >= 0)
+		close(ab->tmp_fd);
+	ab->tmp_map = NULL;
+	ab->tmp_size = 0;
+	ab->tmp_fd = -1;
+	ab->tmp_mtime = 0;
+}
+
+static void ab_runtime_close(struct ab_runtime *ab)
+{
+	ab_runtime_close_tmp(ab);
+	if (ab->has_seddr) {
+		fp_seddr_close(&ab->seddr);
+		ab->has_seddr = 0;
+	}
+}
+
+static void ab_runtime_sync_tmp_file(struct ab_runtime *ab)
+{
+	struct stat st;
+	ab->last_tmp_check = time(NULL);
+	if (stat(FP_TMP_ADBLOCK_BIN, &st) == 0 && st.st_size >= (off_t)sizeof(struct fp_ab_header)) {
+		if (ab->tmp_fd < 0 || st.st_mtime != ab->tmp_mtime || (size_t)st.st_size != ab->tmp_size) {
+			ab_runtime_close_tmp(ab);
+			int fd = open(FP_TMP_ADBLOCK_BIN, O_RDONLY);
+			if (fd >= 0) {
+				set_cloexec(fd);
+				size_t map_sz = (size_t)st.st_size;
+				void *m = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
+				if (m != MAP_FAILED) {
+					struct fp_ab_header th;
+					memcpy(&th, m, sizeof(th));
+					uint64_t bcnt = (uint64_t)th.bucket_mask + 1ULL;
+					uint64_t payload = bcnt * sizeof(struct fp_ab_bucket) + (uint64_t)th.pool_bytes;
+					if (th.magic == FP_AB_MAGIC && th.version == FP_AB_VERSION &&
+					    (bcnt & (bcnt - 1ULL)) == 0ULL && bcnt >= 16ULL && bcnt <= (1ULL << 20) &&
+					    sizeof(th) + payload <= (uint64_t)map_sz &&
+					    fp_crc32_update(0U, (const uint8_t *)m + sizeof(th), (size_t)payload) == th.crc32) {
+						ab->tmp_fd = fd;
+						ab->tmp_map = m;
+						ab->tmp_size = map_sz;
+						ab->tmp_mtime = st.st_mtime;
+					} else {
+						munmap(m, map_sz);
+						close(fd);
+					}
+				} else {
+					close(fd);
+				}
+			}
+		}
+	} else if (ab->tmp_fd >= 0) {
+		ab_runtime_close_tmp(ab);
+	}
+}
+
+static void ab_runtime_refresh(struct ab_runtime *ab, const struct config *c)
+{
+	if (c->seddr_enabled && !ab->has_seddr) {
+		if (fp_seddr_open(&ab->seddr, 1) == 0) {
+			ab->has_seddr = 1;
+			volatile struct fp_seddr_ctrl *ctrl =
+				(volatile struct fp_seddr_ctrl *)((volatile uint8_t *)ab->seddr.base + FP_SEDDR_CTRL_OFFSET);
+			if (ctrl->magic != FP_SEDDR_CTRL_MAGIC || ctrl->version != FP_SEDDR_CTRL_VERSION) {
+				fp_wc_zero32(ctrl, sizeof(*ctrl));
+				ctrl->version = FP_SEDDR_CTRL_VERSION;
+				ctrl->active_bank = 0xffU;
+				ctrl->magic = FP_SEDDR_CTRL_MAGIC;
+				fp_wc_fence();
+			}
+		}
+	} else if (!c->seddr_enabled && ab->has_seddr) {
+		fp_seddr_close(&ab->seddr);
+		ab->has_seddr = 0;
+	}
+
+	ab_runtime_sync_tmp_file(ab);
+}
+
+static void ab_runtime_maybe_refresh_tmp(struct ab_runtime *ab, const struct config *c)
+{
+	if (!ab || !c->adblock_enabled)
+		return;
+	if (ab->has_seddr) {
+		const volatile struct fp_seddr_ctrl *ctrl =
+			(const volatile struct fp_seddr_ctrl *)((const volatile uint8_t *)ab->seddr.base + FP_SEDDR_CTRL_OFFSET);
+		if (ctrl->magic == FP_SEDDR_CTRL_MAGIC && ctrl->active_bank <= 2U)
+			return;
+	}
+	time_t now = time(NULL);
+	if (now - ab->last_tmp_check >= 5)
+		ab_runtime_sync_tmp_file(ab);
+}
+
+static void ab_telemetry_bump(struct ab_runtime *ab, int is_ab_hit, int is_direct,
+			      int is_aaaa_filt, const char *blocked_host)
+{
+	ab->local_queries++;
+	if (is_ab_hit)
+		ab->local_ab_hits++;
+	if (is_direct)
+		ab->local_direct_hits++;
+	if (is_aaaa_filt)
+		ab->local_aaaa_filtered++;
+
+	if (ab->has_seddr) {
+		volatile struct fp_seddr_ctrl *ctrl =
+			(volatile struct fp_seddr_ctrl *)((volatile uint8_t *)ab->seddr.base + FP_SEDDR_CTRL_OFFSET);
+		if (ctrl->magic == FP_SEDDR_CTRL_MAGIC) {
+			ctrl->queries_total = ctrl->queries_total + 1ULL;
+			if (is_ab_hit) {
+				ctrl->adblock_hits = ctrl->adblock_hits + 1ULL;
+				fp_seddr_record_blocked(ctrl, blocked_host);
+			}
+			if (is_direct)
+				ctrl->direct_hits = ctrl->direct_hits + 1ULL;
+			if (is_aaaa_filt)
+				ctrl->aaaa_filtered = ctrl->aaaa_filtered + 1ULL;
+		}
+		return;
+	}
+
+	time_t now = time(NULL);
+	if (is_ab_hit || now - ab->last_stats_flush >= 5) {
+		ab->last_stats_flush = now;
+		FILE *f = fopen(STATS_FALLBACK_PATH ".tmp", "w");
+		if (f) {
+			fprintf(f, "%llu %llu %llu %llu\n",
+				(unsigned long long)ab->local_queries,
+				(unsigned long long)ab->local_ab_hits,
+				(unsigned long long)ab->local_direct_hits,
+				(unsigned long long)ab->local_aaaa_filtered);
+			if (fclose(f) == 0)
+				(void)rename(STATS_FALLBACK_PATH ".tmp", STATS_FALLBACK_PATH);
+			else
+				unlink(STATS_FALLBACK_PATH ".tmp");
+		}
+	}
+}
+
+static int ab_check_domain(const struct ab_runtime *ab, const struct config *c, const char *host)
+{
+	if (!c->adblock_enabled)
+		return 0;
+
+	if (ab->has_seddr) {
+		const volatile struct fp_seddr_ctrl *ctrl =
+			(const volatile struct fp_seddr_ctrl *)((const volatile uint8_t *)ab->seddr.base + FP_SEDDR_CTRL_OFFSET);
+		if (ctrl->magic == FP_SEDDR_CTRL_MAGIC) {
+			uint32_t bank = ctrl->active_bank;
+			if (bank == 0U || bank == 1U) {
+				uint32_t off = (bank == 0U) ? FP_SEDDR_BANK0_OFFSET : FP_SEDDR_BANK1_OFFSET;
+				return fp_ab_lookup_view((const volatile uint8_t *)ab->seddr.base + off,
+							 FP_SEDDR_SINGLE_BANK_MAX, host, NULL, 0) > 0;
+			}
+			if (bank == 2U) {
+				return fp_ab_lookup_view((const volatile uint8_t *)ab->seddr.base + FP_SEDDR_BANK0_OFFSET,
+							 FP_SEDDR_MERGED_BANK_MAX, host, NULL, 0) > 0;
+			}
+		}
+	}
+
+	if (ab->tmp_map && ab->tmp_size >= sizeof(struct fp_ab_header)) {
+		return fp_ab_lookup_view((const volatile uint8_t *)ab->tmp_map,
+					 ab->tmp_size, host, NULL, 0) > 0;
+	}
+	return 0;
+}
+
+/* =========================================================================
+ * DNS Packet Parsing & Fast Synthetic Responses (NXDOMAIN / 0.0.0.0 / NODATA)
+ * ========================================================================= */
+
 static int name_at(const unsigned char *b, size_t len, size_t *offset, char out[254])
 {
 	size_t p = *offset, used = 0, resume = 0, hops = 0;
@@ -245,19 +701,112 @@ static int name_at(const unsigned char *b, size_t len, size_t *offset, char out[
 			unsigned ch = b[p++];
 			if (ch <= 0x20 || ch >= 0x7f)
 				return -1;
-			out[used++] = (char)tolower(ch);
+			out[used++] = (char)tolower((int)ch);
 		}
 	}
 	return -1;
 }
 
-static int question(const unsigned char *b, size_t n, char host[254])
+static int parse_question(const unsigned char *b, size_t n, char host[254],
+			  uint16_t *qtype_out, size_t *qend_out)
 {
 	size_t p = 12;
-	return n >= 12 && be16(b + 4) == 1 && name_at(b, n, &p, host) == 0 && p + 4 <= n ? 0 : -1;
+	if (n < 12 || be16(b + 4) != 1 || name_at(b, n, &p, host) != 0 || p + 4 > n)
+		return -1;
+	if (qtype_out)
+		*qtype_out = be16(b + p);
+	if (qend_out)
+		*qend_out = p + 4;
+	return 0;
 }
 
-static int answers(unsigned char *b, size_t len, struct answer *a, size_t *count)
+static size_t synth_servfail(const unsigned char *q, size_t n, unsigned char *r, size_t rcap)
+{
+	if (n < 12 || rcap < 12)
+		return 0;
+	char dummy_host[254];
+	size_t qend = 0;
+	if (parse_question(q, n, dummy_host, NULL, &qend) == 0 && qend <= rcap) {
+		memcpy(r, q, qend);
+		r[2] = (unsigned char)((q[2] & 0x79U) | 0x80U);
+		r[3] = (unsigned char)(0x82U | (q[3] & 0x10U)); /* RA=1, preserve CD, SERVFAIL */
+		r[4] = 0;
+		r[5] = 1;
+		memset(r + 6, 0, 6);
+		return qend;
+	}
+	memcpy(r, q, 12);
+	r[2] = (unsigned char)((q[2] & 0x79U) | 0x80U);
+	r[3] = (unsigned char)(0x82U | (q[3] & 0x10U));
+	memset(r + 4, 0, 8);
+	return 12;
+}
+
+/* RFC 2308 / RFC 8020 compliant NODATA (NOERROR, ANCOUNT=0) for AAAA/HTTPS filter */
+static size_t synth_nodata(const unsigned char *q, size_t qend, unsigned char *r, size_t rcap)
+{
+	if (qend < 12 || qend > rcap)
+		return 0;
+	memcpy(r, q, qend);
+	r[2] = (unsigned char)((q[2] & 0x79U) | 0x80U); /* QR=1, preserve RD/OPCODE */
+	r[3] = (unsigned char)(0x80U | (q[3] & 0x10U)); /* RA=1, preserve CD, NOERROR */
+	r[4] = 0;
+	r[5] = 1; /* QDCOUNT=1 */
+	memset(r + 6, 0, 6); /* AN=0, NS=0, AR=0 */
+	return qend;
+}
+
+static size_t synth_adblock_reply(const struct config *c, const unsigned char *q,
+				  size_t qend, uint16_t qtype, unsigned char *r, size_t rcap)
+{
+	if (qend < 12 || qend > rcap)
+		return 0;
+
+	if (!c->adblock_zero_ip) {
+		memcpy(r, q, qend);
+		r[2] = (unsigned char)((q[2] & 0x79U) | 0x80U);
+		r[3] = (unsigned char)(0x83U | (q[3] & 0x10U)); /* RA=1, preserve CD, NXDOMAIN */
+		r[4] = 0;
+		r[5] = 1;
+		memset(r + 6, 0, 6);
+		return qend;
+	}
+
+	/* zero_ip mode: 0.0.0.0 for A (1), :: for AAAA (28), NODATA for others */
+	if (qtype != 1U && qtype != 28U)
+		return synth_nodata(q, qend, r, rcap);
+
+	size_t rdata_len = (qtype == 1U) ? 4U : 16U;
+	if (qend + 12U + rdata_len > rcap)
+		return synth_nodata(q, qend, r, rcap);
+
+	memcpy(r, q, qend);
+	r[2] = (unsigned char)((q[2] & 0x79U) | 0x80U);
+	r[3] = (unsigned char)(0x80U | (q[3] & 0x10U)); /* RA=1, preserve CD, NOERROR */
+	r[4] = 0;
+	r[5] = 1;
+	r[6] = 0;
+	r[7] = 1; /* ANCOUNT=1 */
+	memset(r + 8, 0, 4);
+
+	size_t p = qend;
+	r[p++] = 0xc0U;
+	r[p++] = 0x0cU; /* Pointer to QNAME @ offset 12 */
+	r[p++] = (unsigned char)(qtype >> 8);
+	r[p++] = (unsigned char)qtype;
+	r[p++] = 0x00U;
+	r[p++] = 0x01U; /* CLASS IN */
+	r[p++] = 0x00U;
+	r[p++] = 0x00U;
+	r[p++] = 0x00U;
+	r[p++] = 0x3cU; /* TTL = 60s */
+	r[p++] = 0x00U;
+	r[p++] = (unsigned char)rdata_len;
+	memset(r + p, 0, rdata_len);
+	return p + rdata_len;
+}
+
+static int extract_answers(unsigned char *b, size_t len, struct answer *a, size_t *count)
 {
 	size_t p = 12;
 	char name[254];
@@ -279,32 +828,35 @@ static int answers(unsigned char *b, size_t len, struct answer *a, size_t *count
 		uint32_t ttl = be32(b + p + 4);
 		if (p + 10 + size > len)
 			return -1;
-		if (type == 1 && cls == 1 && size == 4) {
-			if (*count < MAX_IPS) {
-				if (ttl > 604800) {
-					ttl = 604800;
-					b[p + 4] = 0;
-					b[p + 5] = 9;
-					b[p + 6] = 0x3a;
-					b[p + 7] = 0x80;
+
+		int af = (type == 1 && cls == 1 && size == 4) ? AF_INET :
+			 (type == 28 && cls == 1 && size == 16) ? AF_INET6 : 0;
+		if (af && *count < MAX_IPS) {
+			if (ttl > 604800U) {
+				ttl = 604800U;
+				b[p + 4] = 0;
+				b[p + 5] = 9;
+				b[p + 6] = 0x3a;
+				b[p + 7] = 0x80;
+			}
+			char ip[INET6_ADDRSTRLEN];
+			if (inet_ntop(af, b + p + 10, ip, sizeof(ip))) {
+				size_t idx;
+				for (idx = 0; idx < *count; idx++) {
+					if (a[idx].af == af && !strcmp(a[idx].ip, ip))
+						break;
 				}
-				char ip[INET_ADDRSTRLEN];
-				if (inet_ntop(AF_INET, b + p + 10, ip, sizeof(ip))) {
-					size_t index;
-					for (index = 0; index < *count; index++) {
-						if (!strcmp(a[index].ip, ip))
-							break;
-					}
-					if (index == *count) {
-						strcpy(a[index].ip, ip);
-						a[index].ttl = 0;
-						(*count)++;
-					}
-					/* Cover DNS transport/cache rounding without shortening shared IPs. */
-					ttl += 30;
-					if (a[index].ttl < ttl)
-						a[index].ttl = ttl;
+				if (idx == *count) {
+					a[idx].af = af;
+					memset(a[idx].raw, 0, sizeof(a[idx].raw));
+					memcpy(a[idx].raw, b + p + 10, size);
+					strcpy(a[idx].ip, ip);
+					a[idx].ttl = 0;
+					(*count)++;
 				}
+				uint32_t eff_ttl = ttl + 30U;
+				if (a[idx].ttl < eff_ttl)
+					a[idx].ttl = eff_ttl;
 			}
 		}
 		p += 10 + size;
@@ -312,12 +864,18 @@ static int answers(unsigned char *b, size_t len, struct answer *a, size_t *count
 	return 0;
 }
 
+/* =========================================================================
+ * Dual-Stack Domain Cache & NFT TTL Deduplicated Batch Installer
+ * ========================================================================= */
+
 static int cache_lock(void)
 {
+	char lpath[512];
+	snprintf(lpath, sizeof(lpath), "%s.lock", get_cache_path());
 #ifdef O_CLOEXEC
-	int f = open(CACHE ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	int f = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
 #else
-	int f = open(CACHE ".lock", O_CREAT | O_RDWR, 0600);
+	int f = open(lpath, O_CREAT | O_RDWR, 0600);
 	set_cloexec(f);
 #endif
 	if (f < 0 || flock(f, LOCK_EX)) {
@@ -335,24 +893,31 @@ static struct record *cache_read(const struct config *c, size_t *count)
 	if (!r)
 		return NULL;
 
-	FILE *f = fopen(CACHE, "r");
+	FILE *f = fopen(get_cache_path(), "r");
 	if (!f)
 		return r;
 	set_cloexec(fileno(f));
 
 	unsigned long long exp;
-	char host[254], ip[INET_ADDRSTRLEN], line[512];
+	char host[254], ip[INET6_ADDRSTRLEN], line[512];
 	uint64_t now = (uint64_t)time(NULL);
-	struct in_addr v;
 
 	while (fgets(line, sizeof(line), f)) {
-		if (sscanf(line, "%llu %253s %15s", &exp, host, ip) != 3 ||
-		    exp <= now || exp > now + 604830 ||
-		    !valid_host(host) || inet_pton(AF_INET, ip, &v) != 1 || !matches(c, host))
+		if (sscanf(line, "%llu %253s %45s", &exp, host, ip) != 3 ||
+		    exp <= now || exp > now + 604830ULL ||
+		    !valid_host(host) || !matches_direct(c, host))
 			continue;
+
+		struct in_addr v4;
+		struct in6_addr v6;
+		int af = (inet_pton(AF_INET, ip, &v4) == 1) ? AF_INET :
+			 (inet_pton(AF_INET6, ip, &v6) == 1) ? AF_INET6 : 0;
+		if (!af)
+			continue;
+
 		size_t i;
 		for (i = 0; i < *count; i++) {
-			if (!strcmp(r[i].host, host) && !strcmp(r[i].ip, ip))
+			if (r[i].af == af && !strcmp(r[i].host, host) && !strcmp(r[i].ip, ip))
 				break;
 		}
 		if (i == MAX_CACHE)
@@ -360,6 +925,7 @@ static struct record *cache_read(const struct config *c, size_t *count)
 		if (i == *count) {
 			strcpy(r[i].host, host);
 			strcpy(r[i].ip, ip);
+			r[i].af = af;
 			(*count)++;
 		}
 		if (r[i].expiry < exp)
@@ -369,7 +935,7 @@ static struct record *cache_read(const struct config *c, size_t *count)
 	return r;
 }
 
-static int restore(const struct config *c)
+static int restore_family(const struct config *c, int target_af)
 {
 	int lock = cache_lock();
 	if (lock < 0)
@@ -383,10 +949,10 @@ static int restore(const struct config *c)
 	uint64_t now = (uint64_t)time(NULL);
 	int first = 1;
 	for (size_t i = 0; i < count; i++) {
-		if (!r[i].ip[0])
+		if (!r[i].ip[0] || r[i].af != target_af)
 			continue;
 		for (size_t j = i + 1; j < count; j++) {
-			if (!strcmp(r[i].ip, r[j].ip)) {
+			if (r[j].af == target_af && !strcmp(r[i].ip, r[j].ip)) {
 				if (r[i].expiry < r[j].expiry)
 					r[i].expiry = r[j].expiry;
 				r[j].ip[0] = 0;
@@ -409,8 +975,84 @@ static int restore(const struct config *c)
 	return 0;
 }
 
-static int run_nft_batch(const struct answer *a, size_t n, int use_destroy)
+static uint32_t dedup_slot_for(int af, const uint8_t raw[16])
 {
+	size_t n = (af == AF_INET) ? 4U : 16U;
+	uint32_t h = fp_crc32_update((uint32_t)af, raw, n);
+	return h & (NFT_DEDUP_SLOTS - 1U);
+}
+
+static int nft_dedup_is_fresh(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
+{
+	uint32_t idx = dedup_slot_for(af, raw);
+	const struct nft_dedup_slot *s = &g_nft_dedup[idx];
+	size_t n = (af == AF_INET) ? 4U : 16U;
+	if (s->af != af || memcmp(s->raw, raw, n) != 0)
+		return 0;
+	int64_t rem = s->valid_until_sec - now_m;
+	int64_t min_keep = (int64_t)(ttl / 2U);
+	if (min_keep < 45)
+		min_keep = (ttl > 45U) ? 45 : (int64_t)(ttl / 2U);
+	return rem > min_keep;
+}
+
+static void nft_dedup_record(int af, const uint8_t raw[16], uint32_t ttl, int64_t now_m)
+{
+	uint32_t idx = dedup_slot_for(af, raw);
+	struct nft_dedup_slot *s = &g_nft_dedup[idx];
+	s->af = af;
+	memset(s->raw, 0, sizeof(s->raw));
+	memcpy(s->raw, raw, (af == AF_INET) ? 4U : 16U);
+	s->valid_until_sec = now_m + (int64_t)ttl;
+}
+
+static void emit_nft_family_cmds(FILE *f, const char *set_name,
+				 const struct answer *a, size_t n,
+				 int target_af, int use_destroy)
+{
+	size_t cnt = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].af == target_af)
+			cnt++;
+	}
+	if (!cnt)
+		return;
+
+	if (use_destroy) {
+		fprintf(f, "destroy element inet flowproxy %s { ", set_name);
+		int first = 1;
+		for (size_t i = 0; i < n; i++) {
+			if (a[i].af != target_af)
+				continue;
+			fprintf(f, "%s%s", first ? "" : ", ", a[i].ip);
+			first = 0;
+		}
+		fprintf(f, " }\n");
+	}
+
+	fprintf(f, "add element inet flowproxy %s { ", set_name);
+	int first = 1;
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].af != target_af)
+			continue;
+		fprintf(f, "%s%s timeout %us", first ? "" : ", ", a[i].ip, a[i].ttl);
+		first = 0;
+	}
+	fprintf(f, " }\n");
+}
+
+static int run_nft_batch(const struct config *c, const struct answer *a, size_t n, int use_destroy)
+{
+	size_t v4_cnt = 0, v6_cnt = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (a[i].af == AF_INET)
+			v4_cnt++;
+		else if (a[i].af == AF_INET6 && c->ipv6_set)
+			v6_cnt++;
+	}
+	if (!v4_cnt && !v6_cnt)
+		return 0;
+
 	int fd[2];
 	if (pipe(fd))
 		return -1;
@@ -434,7 +1076,7 @@ static int run_nft_batch(const struct answer *a, size_t n, int use_destroy)
 			if (devnull > STDERR_FILENO)
 				close(devnull);
 		}
-		execl(NFT_BIN, "nft", "-f", "-", (char *)NULL);
+		execl(get_nft_bin(), "nft", "-f", "-", (char *)NULL);
 		_exit(127);
 	}
 	close(fd[0]);
@@ -445,16 +1087,11 @@ static int run_nft_batch(const struct answer *a, size_t n, int use_destroy)
 		while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {}
 		return -1;
 	}
-	if (use_destroy) {
-		fprintf(f, "destroy element inet flowproxy fp_direct_domains { ");
-		for (size_t i = 0; i < n; i++)
-			fprintf(f, "%s%s", i ? ", " : "", a[i].ip);
-		fprintf(f, " }\n");
-	}
-	fprintf(f, "add element inet flowproxy fp_direct_domains { ");
-	for (size_t i = 0; i < n; i++)
-		fprintf(f, "%s%s timeout %us", i ? ", " : "", a[i].ip, a[i].ttl);
-	fprintf(f, " }\n");
+
+	if (v4_cnt)
+		emit_nft_family_cmds(f, "fp_direct_domains", a, n, AF_INET, use_destroy);
+	if (v6_cnt)
+		emit_nft_family_cmds(f, "fp_direct_domains_v6", a, n, AF_INET6, use_destroy);
 
 	int write_err = ferror(f);
 	int close_err = fclose(f);
@@ -466,20 +1103,35 @@ static int run_nft_batch(const struct answer *a, size_t n, int use_destroy)
 	return (!write_err && !close_err && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
-static int apply_answers(const struct answer *a, size_t n)
+static int apply_answers(const struct config *c, const struct answer *a, size_t n)
 {
 	if (!n)
 		return 0;
-	/* Refresh existing timeouts via destroy+add (nftables >= 1.0.7), fallback to add. */
-	if (run_nft_batch(a, n, 1) == 0)
+	if (run_nft_batch(c, a, n, 1) == 0)
 		return 0;
-	return run_nft_batch(a, n, 0);
+	return run_nft_batch(c, a, n, 0);
 }
 
-static int install_answers(const struct config *c, const char *host, const struct answer *a, size_t n)
+static int install_answers(const struct config *c, const char *host,
+			   const struct answer *a, size_t n, int allow_dedup)
 {
 	if (!n || !valid_host(host))
 		return 0;
+
+	int64_t now_m = mono_sec();
+	if (allow_dedup) {
+		int all_fresh = 1;
+		for (size_t i = 0; i < n; i++) {
+			if (a[i].af == AF_INET6 && !c->ipv6_set)
+				continue;
+			if (!nft_dedup_is_fresh(a[i].af, a[i].raw, a[i].ttl, now_m)) {
+				all_fresh = 0;
+				break;
+			}
+		}
+		if (all_fresh)
+			return 0;
+	}
 
 	int lock = cache_lock();
 	if (lock < 0)
@@ -500,7 +1152,7 @@ static int install_answers(const struct config *c, const char *host, const struc
 		uint64_t new_exp = now + effective[i].ttl;
 		size_t match_idx = count;
 		for (size_t j = 0; j < count; j++) {
-			if (!strcmp(cached[j].ip, effective[i].ip)) {
+			if (cached[j].af == effective[i].af && !strcmp(cached[j].ip, effective[i].ip)) {
 				if (cached[j].expiry > now + effective[i].ttl)
 					effective[i].ttl = (uint32_t)(cached[j].expiry - now);
 				if (!strcmp(cached[j].host, host))
@@ -513,6 +1165,7 @@ static int install_answers(const struct config *c, const char *host, const struc
 		} else if (count < MAX_CACHE) {
 			strcpy(cached[count].host, host);
 			strcpy(cached[count].ip, effective[i].ip);
+			cached[count].af = effective[i].af;
 			cached[count].expiry = new_exp;
 			count++;
 		}
@@ -520,20 +1173,23 @@ static int install_answers(const struct config *c, const char *host, const struc
 
 	struct stat st;
 	int rc = -1;
-	if ((!stat(CACHE, &st) && st.st_size > 1048576) || count >= MAX_CACHE) {
-		FILE *f = fopen(CACHE ".new", "w");
+	const char *cpath = get_cache_path();
+	char cnew[512];
+	snprintf(cnew, sizeof(cnew), "%s.new", cpath);
+	if ((!stat(cpath, &st) && st.st_size > 1048576) || count >= MAX_CACHE) {
+		FILE *f = fopen(cnew, "w");
 		if (f) {
 			set_cloexec(fileno(f));
 			for (size_t i = 0; i < count; i++)
 				fprintf(f, "%llu %s %s\n", (unsigned long long)cached[i].expiry, cached[i].host, cached[i].ip);
 			int err = ferror(f);
-			if (fclose(f) == 0 && !err && rename(CACHE ".new", CACHE) == 0)
+			if (fclose(f) == 0 && !err && rename(cnew, cpath) == 0)
 				rc = 0;
 			else
-				unlink(CACHE ".new");
+				unlink(cnew);
 		}
 	} else {
-		FILE *f = fopen(CACHE, "a");
+		FILE *f = fopen(cpath, "a");
 		if (f) {
 			set_cloexec(fileno(f));
 			for (size_t i = 0; i < n; i++)
@@ -545,12 +1201,24 @@ static int install_answers(const struct config *c, const char *host, const struc
 	}
 
 	if (rc == 0)
-		rc = apply_answers(effective, n);
+		rc = apply_answers(c, effective, n);
+
+	if (rc == 0 && allow_dedup) {
+		for (size_t i = 0; i < n; i++) {
+			if (effective[i].af == AF_INET6 && !c->ipv6_set)
+				continue;
+			nft_dedup_record(effective[i].af, effective[i].raw, effective[i].ttl, now_m);
+		}
+	}
 
 	free(cached);
 	close(lock);
 	return rc;
 }
+
+/* =========================================================================
+ * Blocking Exchange Helper (used ONLY for TCP / TC=1 retry & --warm)
+ * ========================================================================= */
 
 static void io_timeout(int s)
 {
@@ -564,7 +1232,7 @@ static int full_io(int s, void *buf, size_t n, int writing)
 	size_t p = 0;
 	while (p < n) {
 		ssize_t r = writing ? send(s, (char *)buf + p, n - p, MSG_NOSIGNAL)
-		                    : recv(s, (char *)buf + p, n - p, 0);
+				    : recv(s, (char *)buf + p, n - p, 0);
 		if (r < 0 && errno == EINTR)
 			continue;
 		if (r <= 0)
@@ -574,11 +1242,11 @@ static int full_io(int s, void *buf, size_t n, int writing)
 	return 0;
 }
 
-static ssize_t exchange(const struct sockaddr_in *target, int tcp,
-                        const unsigned char *q, size_t qlen,
-                        unsigned char *r, size_t rcap)
+static ssize_t exchange_ep(const struct endpoint *target, int tcp,
+			   const unsigned char *q, size_t qlen,
+			   unsigned char *r, size_t rcap)
 {
-	int s = open_socket(tcp ? SOCK_STREAM : SOCK_DGRAM);
+	int s = open_socket_af(target->af, tcp ? SOCK_STREAM : SOCK_DGRAM);
 	if (s < 0)
 		return -1;
 	io_timeout(s);
@@ -589,13 +1257,13 @@ static ssize_t exchange(const struct sockaddr_in *target, int tcp,
 		return -1;
 	}
 
-	int connected = connect(s, (const struct sockaddr *)target, sizeof(*target));
+	int connected = connect(s, (const struct sockaddr *)&target->ss, target->slen);
 	if (connected < 0 && errno == EINPROGRESS) {
 		struct pollfd p = { s, POLLOUT, 0 };
 		int err = 0;
 		socklen_t size = sizeof(err);
 		connected = (poll(&p, 1, 2000) > 0 && (p.revents & POLLOUT) &&
-		             !getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &size) && !err) ? 0 : -1;
+			     !getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &size) && !err) ? 0 : -1;
 	}
 	if (connected != 0 || fcntl(s, F_SETFL, flags) < 0) {
 		close(s);
@@ -618,93 +1286,112 @@ static ssize_t exchange(const struct sockaddr_in *target, int tcp,
 	return n;
 }
 
-static ssize_t resolve_query(const struct config *c, int tcp,
-                             const unsigned char *q, size_t qlen,
-                             unsigned char *r, size_t rcap)
+static ssize_t resolve_blocking_query(const struct config *c, struct ab_runtime *ab,
+				      int tcp, int bump_stats, const unsigned char *q, size_t qlen,
+				      unsigned char *r, size_t rcap)
 {
 	char host[254], response_host[254];
+	uint16_t qtype = 0;
+	size_t qend = 0;
 	if (qlen < 12 || (q[2] & 0x80))
 		return -1;
 
-	int parsed = (question(q, qlen, host) == 0);
-	int direct = parsed && matches(c, host);
-	const struct sockaddr_in *upstream = direct ? &c->direct : &c->upstream;
+	ab_runtime_maybe_refresh_tmp(ab, c);
+	int parsed = (parse_question(q, qlen, host, &qtype, &qend) == 0);
+	if (parsed && ab && ab_check_domain(ab, c, host)) {
+		if (bump_stats)
+			ab_telemetry_bump(ab, 1, 0, 0, host);
+		size_t sn = synth_adblock_reply(c, q, qend, qtype, r, rcap);
+		return sn > 0 ? (ssize_t)sn : -1;
+	}
 
-	ssize_t n = exchange(upstream, tcp, q, qlen, r, rcap);
-	/* Retry truncated UDP responses over TCP so full A-record sets are cached. */
+	int direct = parsed && matches_direct(c, host);
+	if (parsed && c->aaaa_filter && !direct && !matches_builtin_aaaa_keep(host) &&
+	    (qtype == 28U || qtype == 64U || qtype == 65U)) {
+		if (bump_stats)
+			ab_telemetry_bump(ab, 0, 0, 1, NULL);
+		size_t sn = synth_nodata(q, qend, r, rcap);
+		return sn > 0 ? (ssize_t)sn : -1;
+	}
+
+	if (bump_stats && ab)
+		ab_telemetry_bump(ab, 0, direct, 0, NULL);
+
+	const struct endpoint *upstream = direct ? &c->direct : &c->upstream;
+	ssize_t n = exchange_ep(upstream, tcp, q, qlen, r, rcap);
 	if (!tcp && n >= 12 && (r[2] & 2)) {
-		ssize_t tn = exchange(upstream, 1, q, qlen, r, rcap);
+		ssize_t tn = exchange_ep(upstream, 1, q, qlen, r, rcap);
 		if (tn >= 12)
 			n = tn;
 	}
 	if (n < 12 || r[0] != q[0] || r[1] != q[1] || !(r[2] & 0x80) ||
-	    (parsed && (question(r, (size_t)n, response_host) != 0 || strcmp(host, response_host) != 0)))
+	    (parsed && (parse_question(r, (size_t)n, response_host, NULL, NULL) != 0 ||
+			strcmp(host, response_host) != 0)))
 		return -1;
 
 	if (direct) {
 		struct answer a[MAX_IPS];
 		size_t count = 0;
-		if (answers(r, (size_t)n, a, &count) != 0)
+		if (extract_answers(r, (size_t)n, a, &count) != 0)
 			return -1;
-		if (install_answers(c, host, a, count) != 0) {
-			fprintf(stderr, "flowproxy-dns: cannot install/cache direct addresses for %s\n", host);
+		if (install_answers(c, host, a, count, 0) != 0)
 			return -1;
-		}
 	}
-	return n;
-}
-
-static size_t servfail(const unsigned char *q, size_t n, unsigned char *r, size_t rcap)
-{
-	if (n < 12)
-		return 0;
-	if (n > rcap)
-		n = rcap;
-	memcpy(r, q, n);
-	r[2] |= 0x80;
-	r[2] &= (unsigned char)~0x02;
-	r[3] = (unsigned char)((r[3] & 0xf0) | 2);
-	memset(r + 6, 0, 6);
 	return n;
 }
 
 #ifndef UNIT_TEST
-static volatile sig_atomic_t running = 1;
+static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_reload_req = 0;
 
-static void stopped(int sig)
+static void on_stop_sig(int sig)
 {
 	(void)sig;
-	running = 0;
+	g_running = 0;
 }
 
-static void udp_worker(const struct config *c, int sock,
-                       const unsigned char *q, size_t qlen,
-                       const struct sockaddr_in *client, socklen_t cl)
+static void on_hup_sig(int sig)
+{
+	(void)sig;
+	g_reload_req = 1;
+}
+
+static void tcp_fallback_udp_worker(const struct config *c, struct ab_runtime *ab,
+				    int udp_listen_fd, const unsigned char *q, size_t qlen,
+				    const struct sockaddr_in *client, socklen_t cl)
 {
 	unsigned char *r = malloc(DNS_MAX_MSG);
 	if (!r)
 		return;
-	ssize_t n = resolve_query(c, 0, q, qlen, r, DNS_MAX_MSG);
+	ssize_t n = resolve_blocking_query(c, ab, 1, 0, q, qlen, r, DNS_MAX_MSG);
 	if (n < 0)
-		n = (ssize_t)servfail(q, qlen, r, DNS_MAX_MSG);
+		n = (ssize_t)synth_servfail(q, qlen, r, DNS_MAX_MSG);
 	if (n > 0) {
-		/* Truncate gracefully if a TCP-retried response exceeds standard EDNS0/UDP payload. */
 		if (n > UDP_BUF_SIZE) {
-			r[2] |= 0x02;
-			n = (ssize_t)qlen;
-			if (n <= UDP_BUF_SIZE) {
-				memcpy(r, q, (size_t)n);
-				r[2] |= 0x82;
-				r[3] = (unsigned char)(r[3] & 0xf0);
+			char dummy_host[254];
+			size_t qend = 0;
+			if (parse_question(q, qlen, dummy_host, NULL, &qend) == 0 && qend <= UDP_BUF_SIZE) {
+				memcpy(r, q, qend);
+				r[2] = (unsigned char)((q[2] & 0x79U) | 0x82U); /* QR=1, TC=1 */
+				r[3] = (unsigned char)(0x80U | (q[3] & 0x10U));
+				r[4] = 0;
+				r[5] = 1;
 				memset(r + 6, 0, 6);
+				n = (ssize_t)qend;
+			} else {
+				memcpy(r, q, 12);
+				r[2] = (unsigned char)((q[2] & 0x79U) | 0x82U);
+				r[3] = (unsigned char)(0x80U | (q[3] & 0x10U));
+				memset(r + 4, 0, 8);
+				n = 12;
 			}
 		}
-		(void)sendto(sock, r, (size_t)n, MSG_NOSIGNAL, (const struct sockaddr *)client, cl);
+		(void)sendto(udp_listen_fd, r, (size_t)n, MSG_NOSIGNAL, (const struct sockaddr *)client, cl);
 	}
 	free(r);
 }
 
-static void tcp_worker(const struct config *c, int s)
+static void tcp_stream_worker(const struct config *c, struct ab_runtime *ab, int s)
 {
 	unsigned char *q = malloc(DNS_MAX_MSG);
 	unsigned char *r = malloc(DNS_MAX_MSG);
@@ -722,9 +1409,9 @@ static void tcp_worker(const struct config *c, int s)
 		size_t len = be16(prefix);
 		if (len < 12 || full_io(s, q, len, 0))
 			break;
-		ssize_t n = resolve_query(c, 1, q, len, r, DNS_MAX_MSG);
+		ssize_t n = resolve_blocking_query(c, ab, 1, 1, q, len, r, DNS_MAX_MSG);
 		if (n < 0)
-			n = (ssize_t)servfail(q, len, r, DNS_MAX_MSG);
+			n = (ssize_t)synth_servfail(q, len, r, DNS_MAX_MSG);
 		if (n <= 0)
 			break;
 		prefix[0] = (unsigned char)((unsigned)n >> 8);
@@ -736,9 +1423,9 @@ static void tcp_worker(const struct config *c, int s)
 	free(r);
 }
 
-static int listener(const struct sockaddr_in *a, int type)
+static int listener_v4(const struct sockaddr_in *a, int type)
 {
-	int s = open_socket(type);
+	int s = open_socket_af(AF_INET, type);
 	if (s < 0)
 		return -1;
 	int one = 1;
@@ -748,56 +1435,74 @@ static int listener(const struct sockaddr_in *a, int type)
 		close(s);
 		return -1;
 	}
+	if (type == SOCK_DGRAM) {
+		int fl = fcntl(s, F_GETFL, 0);
+		if (fl >= 0)
+			(void)fcntl(s, F_SETFL, fl | O_NONBLOCK);
+	}
 	return s;
 }
 
-/* Query the running bridge directly rather than relying on BusyBox nslookup port syntax. */
 static int warm(const struct config *c)
 {
 	unsigned char *r = malloc(DNS_MAX_MSG);
 	if (!r)
 		return 1;
 
-	int failed = 0;
-	for (size_t i = 0; i < c->ns; i++) {
-		unsigned char q[512] = { 0 };
-		uint16_t id = (uint16_t)((unsigned)getpid() + i);
-		q[0] = (unsigned char)(id >> 8);
-		q[1] = (unsigned char)id;
-		q[2] = 1;
-		q[5] = 1;
-		size_t offset = 12;
-		const char *label = c->suffix[i];
-		int invalid = 0;
-		while (*label) {
-			const char *dot = strchr(label, '.');
-			size_t len = dot ? (size_t)(dot - label) : strlen(label);
-			if (!len || len > 63 || offset + len + 6 > sizeof(q)) {
-				invalid = 1;
-				break;
-			}
-			q[offset++] = (unsigned char)len;
-			memcpy(q + offset, label, len);
-			offset += len;
-			if (!dot)
-				break;
-			label = dot + 1;
-		}
-		if (invalid) {
-			failed = 1;
-			continue;
-		}
-		q[offset++] = 0;
-		q[offset++] = 0;
-		q[offset++] = 1;
-		q[offset++] = 0;
-		q[offset++] = 1;
+	struct endpoint listen_ep;
+	memset(&listen_ep, 0, sizeof(listen_ep));
+	memcpy(&listen_ep.ss, &c->listen, sizeof(c->listen));
+	listen_ep.slen = (socklen_t)sizeof(c->listen);
+	listen_ep.af = AF_INET;
 
-		ssize_t n = exchange(&c->listen, 0, q, offset, r, DNS_MAX_MSG);
-		if (n >= 12 && (r[2] & 2))
-			n = exchange(&c->listen, 1, q, offset, r, DNS_MAX_MSG);
-		if (n < 12 || r[0] != q[0] || r[1] != q[1] || (r[3] & 15) == 2)
-			failed = 1;
+	int failed = 0;
+	uint16_t qtypes[2] = { 1U, (uint16_t)(c->ipv6_set ? 28U : 0U) };
+
+	for (size_t i = 0; i < c->ns; i++) {
+		for (int qt_i = 0; qt_i < 2; qt_i++) {
+			uint16_t qt = qtypes[qt_i];
+			if (!qt)
+				continue;
+
+			unsigned char q[512] = { 0 };
+			uint16_t id = (uint16_t)((unsigned)getpid() + i * 2U + (unsigned)qt_i);
+			q[0] = (unsigned char)(id >> 8);
+			q[1] = (unsigned char)id;
+			q[2] = 1;
+			q[5] = 1;
+			size_t offset = 12;
+			const char *label = c->suffix[i];
+			int invalid = 0;
+			while (*label) {
+				const char *dot = strchr(label, '.');
+				size_t len = dot ? (size_t)(dot - label) : strlen(label);
+				if (!len || len > 63 || offset + len + 6 > sizeof(q)) {
+					invalid = 1;
+					break;
+				}
+				q[offset++] = (unsigned char)len;
+				memcpy(q + offset, label, len);
+				offset += len;
+				if (!dot)
+					break;
+				label = dot + 1;
+			}
+			if (invalid) {
+				failed = 1;
+				continue;
+			}
+			q[offset++] = 0;
+			q[offset++] = (unsigned char)(qt >> 8);
+			q[offset++] = (unsigned char)qt;
+			q[offset++] = 0;
+			q[offset++] = 1;
+
+			ssize_t n = exchange_ep(&listen_ep, 0, q, offset, r, DNS_MAX_MSG);
+			if (n >= 12 && (r[2] & 2))
+				n = exchange_ep(&listen_ep, 1, q, offset, r, DNS_MAX_MSG);
+			if (n < 12 || r[0] != q[0] || r[1] != q[1] || (r[3] & 15) == 2)
+				failed = 1;
+		}
 	}
 	free(r);
 	return failed;
@@ -814,10 +1519,41 @@ static void reap_children(pid_t children[MAX_CHILDREN])
 	}
 }
 
+static void udp_tx_close(struct udp_tx *tx)
+{
+	if (tx->up_fd >= 0)
+		close(tx->up_fd);
+	tx->up_fd = -1;
+	tx->active = 0;
+}
+
+static int spawn_limited_worker(pid_t children[MAX_CHILDREN])
+{
+	size_t slot;
+	for (slot = 0; slot < MAX_CHILDREN; slot++) {
+		if (!children[slot])
+			break;
+	}
+	if (slot == MAX_CHILDREN)
+		return -2;
+	pid_t p = fork();
+	if (p < 0)
+		return -1;
+	if (p > 0) {
+		children[slot] = p;
+		return 1;
+	}
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
+	alarm(6);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2 || argc > 3) {
-		fprintf(stderr, "usage: flowproxy-dns CONFIG [--check|--restore|--warm]\n");
+		fprintf(stderr, "usage: flowproxy-dns CONFIG [--check|--restore|--restore-v6|--warm]\n");
 		return 2;
 	}
 
@@ -830,120 +1566,342 @@ int main(int argc, char **argv)
 
 	if (argc == 3) {
 		int rc = !strcmp(argv[2], "--check") ? 0 :
-		         !strcmp(argv[2], "--restore") ? restore(c) :
-		         !strcmp(argv[2], "--warm") ? warm(c) : 2;
+			 !strcmp(argv[2], "--restore") ? restore_family(c, AF_INET) :
+			 !strcmp(argv[2], "--restore-v6") ? restore_family(c, AF_INET6) :
+			 !strcmp(argv[2], "--warm") ? warm(c) : 2;
 		free(c);
 		return rc ? 2 : 0;
 	}
 
 	umask(077);
 	signal(SIGPIPE, SIG_IGN);
-	signal(SIGTERM, stopped);
-	signal(SIGINT, stopped);
+	signal(SIGTERM, on_stop_sig);
+	signal(SIGINT, on_stop_sig);
+	signal(SIGHUP, on_hup_sig);
 
 	int udp = -1, tcp = -1, ret = 1;
-	unsigned char *udp_q = malloc(UDP_BUF_SIZE);
-	unsigned char *udp_err = malloc(UDP_BUF_SIZE);
-	if (!udp_q || !udp_err)
-		goto out;
+	struct ab_runtime ab;
+	memset(&ab, 0, sizeof(ab));
+	ab.seddr.fd = -1;
+	ab.tmp_fd = -1;
 
-	udp = listener(&c->listen, SOCK_DGRAM);
-	tcp = listener(&c->listen, SOCK_STREAM);
+	struct udp_tx *tx_pool = calloc(MAX_UDP_TX, sizeof(*tx_pool));
+	unsigned char *pkt_buf = malloc(UDP_BUF_SIZE);
+	unsigned char *rep_buf = malloc(UDP_BUF_SIZE);
+	if (!tx_pool || !pkt_buf || !rep_buf)
+		goto out;
+	for (size_t i = 0; i < MAX_UDP_TX; i++)
+		tx_pool[i].up_fd = -1;
+
+	ab_runtime_refresh(&ab, c);
+
+	udp = listener_v4(&c->listen, SOCK_DGRAM);
+	tcp = listener_v4(&c->listen, SOCK_STREAM);
 	if (udp < 0 || tcp < 0) {
 		perror("flowproxy-dns: bind");
 		goto out;
 	}
 
-	/* Atomically publish PID to READY so readers never observe an empty file. */
-	FILE *ready = fopen(READY ".tmp", "w");
+	const char *rpath = get_ready_path();
+	char rtmp[512];
+	snprintf(rtmp, sizeof(rtmp), "%s.tmp", rpath);
+	FILE *ready = fopen(rtmp, "w");
 	if (!ready)
 		goto out;
 	set_cloexec(fileno(ready));
 	fprintf(ready, "%ld\n", (long)getpid());
 	int ready_err = ferror(ready);
-	if (fclose(ready) != 0 || ready_err || rename(READY ".tmp", READY) != 0) {
-		unlink(READY ".tmp");
+	if (fclose(ready) != 0 || ready_err || rename(rtmp, rpath) != 0) {
+		unlink(rtmp);
 		goto out;
 	}
 
 	pid_t children[MAX_CHILDREN] = { 0 };
+	uint16_t tx_seq = (uint16_t)(getpid() ^ time(NULL));
 	ret = 0;
 
-	while (running) {
+	while (g_running) {
+		if (g_reload_req) {
+			g_reload_req = 0;
+			struct config *next_c = calloc(1, sizeof(*next_c));
+			if (next_c) {
+				if (load_config(argv[1], next_c) == 0) {
+					free(c);
+					c = next_c;
+				} else {
+					free(next_c);
+				}
+			}
+			ab_runtime_refresh(&ab, c);
+		}
+
+		ab_runtime_maybe_refresh_tmp(&ab, c);
 		reap_children(children);
-		struct pollfd fds[2] = { { udp, POLLIN, 0 }, { tcp, POLLIN, 0 } };
-		if (poll(fds, 2, 500) <= 0)
+
+		/* Expire timed-out in-flight UDP transactions */
+		long long now = mono_ms();
+		long long next_exp = now + 500LL;
+		struct pollfd pfds[2 + MAX_UDP_TX];
+		int tx_map[2 + MAX_UDP_TX];
+		nfds_t nfds = 0;
+
+		pfds[nfds].fd = udp;
+		pfds[nfds].events = POLLIN;
+		pfds[nfds].revents = 0;
+		tx_map[nfds++] = -1;
+
+		pfds[nfds].fd = tcp;
+		pfds[nfds].events = POLLIN;
+		pfds[nfds].revents = 0;
+		tx_map[nfds++] = -2;
+
+		for (size_t i = 0; i < MAX_UDP_TX; i++) {
+			if (!tx_pool[i].active)
+				continue;
+			if (now >= tx_pool[i].deadline_ms) {
+				size_t slen = synth_servfail(tx_pool[i].qbuf, tx_pool[i].qlen, rep_buf, UDP_BUF_SIZE);
+				if (slen > 0)
+					(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+						     (struct sockaddr *)&tx_pool[i].client_addr,
+						     tx_pool[i].client_len);
+				udp_tx_close(&tx_pool[i]);
+				continue;
+			}
+			if (tx_pool[i].deadline_ms < next_exp)
+				next_exp = tx_pool[i].deadline_ms;
+			pfds[nfds].fd = tx_pool[i].up_fd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			tx_map[nfds++] = (int)i;
+		}
+
+		int wait_ms = (int)(next_exp - now);
+		if (wait_ms < 5)
+			wait_ms = 5;
+		if (poll(pfds, nfds, wait_ms) <= 0)
 			continue;
-		reap_children(children);
 
-		for (int type = 0; type < 2; type++) {
-			if (!(fds[type].revents & POLLIN))
+		/* 1. Handle upstream UDP responses first to free transaction slots */
+		for (nfds_t k = 2; k < nfds; k++) {
+			if (!(pfds[k].revents & (POLLIN | POLLERR | POLLHUP)))
+				continue;
+			struct udp_tx *tx = &tx_pool[tx_map[k]];
+			if (!tx->active)
 				continue;
 
-			struct sockaddr_in client;
-			socklen_t cl = sizeof(client);
-			ssize_t n = 0;
-			int s = udp;
+			ssize_t rn = recv(tx->up_fd, rep_buf, UDP_BUF_SIZE, 0);
+			if (rn < 12) {
+				size_t slen = synth_servfail(tx->qbuf, tx->qlen, rep_buf, UDP_BUF_SIZE);
+				if (slen > 0)
+					(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+						     (struct sockaddr *)&tx->client_addr, tx->client_len);
+				udp_tx_close(tx);
+				continue;
+			}
 
-			if (type) {
-				s = accept(tcp, NULL, NULL);
-				if (s < 0)
-					continue;
-				set_cloexec(s);
+			uint16_t r_txid = be16(rep_buf);
+			if (r_txid != tx->up_txid || !(rep_buf[2] & 0x80U))
+				continue;
+
+			/* Header-only upstream error reply (e.g. QDCOUNT=0 SERVFAIL/REFUSED/FORMERR) */
+			if (be16(rep_buf + 4) == 0 && (rep_buf[3] & 0x0fU) != 0U) {
+				size_t slen = synth_servfail(tx->qbuf, tx->qlen, rep_buf, UDP_BUF_SIZE);
+				if (slen > 0)
+					(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+						     (struct sockaddr *)&tx->client_addr, tx->client_len);
+				udp_tx_close(tx);
+				continue;
+			}
+
+			char r_host[254];
+			if (tx->qname[0] && (parse_question(rep_buf, (size_t)rn, r_host, NULL, NULL) != 0 ||
+					     strcmp(r_host, tx->qname) != 0))
+				continue;
+
+			/* Restore client's original transaction ID */
+			rep_buf[0] = (unsigned char)(tx->client_txid >> 8);
+			rep_buf[1] = (unsigned char)tx->client_txid;
+
+			/* Truncated UDP response -> hand off to bounded TCP retry worker */
+			if (rep_buf[2] & 0x02U) {
+				int w = spawn_limited_worker(children);
+				if (w == 0) {
+					close(tcp);
+					for (size_t j = 0; j < MAX_UDP_TX; j++)
+						udp_tx_close(&tx_pool[j]);
+					tcp_fallback_udp_worker(c, &ab, udp, tx->qbuf, tx->qlen,
+								&tx->client_addr, tx->client_len);
+					close(udp);
+					ab_runtime_close(&ab);
+					free(tx_pool);
+					free(pkt_buf);
+					free(rep_buf);
+					free(c);
+					_exit(0);
+				}
+				if (w < 0)
+					(void)sendto(udp, rep_buf, (size_t)rn, MSG_NOSIGNAL,
+						     (struct sockaddr *)&tx->client_addr, tx->client_len);
+				udp_tx_close(tx);
+				continue;
+			}
+
+			int ok = 1;
+			if (tx->is_direct) {
+				struct answer ans[MAX_IPS];
+				size_t acnt = 0;
+				if (extract_answers(rep_buf, (size_t)rn, ans, &acnt) != 0 ||
+				    install_answers(c, tx->qname, ans, acnt, 1) != 0)
+					ok = 0;
+			}
+
+			if (!ok) {
+				size_t slen = synth_servfail(tx->qbuf, tx->qlen, rep_buf, UDP_BUF_SIZE);
+				if (slen > 0)
+					(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+						     (struct sockaddr *)&tx->client_addr, tx->client_len);
 			} else {
-				n = recvfrom(udp, udp_q, UDP_BUF_SIZE, 0, (struct sockaddr *)&client, &cl);
-				if (n < 12)
-					continue;
+				(void)sendto(udp, rep_buf, (size_t)rn, MSG_NOSIGNAL,
+					     (struct sockaddr *)&tx->client_addr, tx->client_len);
 			}
+			udp_tx_close(tx);
+		}
 
-			size_t slot;
-			for (slot = 0; slot < MAX_CHILDREN; slot++) {
-				if (!children[slot])
+		/* 2. Drain inbound UDP DNS queries in zero-fork non-blocking loop */
+		if (pfds[0].revents & POLLIN) {
+			for (int burst = 0; burst < 32; burst++) {
+				struct sockaddr_in client;
+				socklen_t cl = sizeof(client);
+				ssize_t qn = recvfrom(udp, pkt_buf, UDP_BUF_SIZE, 0,
+						      (struct sockaddr *)&client, &cl);
+				if (qn < 0) {
+					if (errno == EINTR)
+						continue;
 					break;
-			}
-			if (slot == MAX_CHILDREN) {
-				if (type) {
-					close(s);
-				} else {
-					size_t len = servfail(udp_q, (size_t)n, udp_err, UDP_BUF_SIZE);
-					if (len > 0)
-						(void)sendto(udp, udp_err, len, MSG_NOSIGNAL, (struct sockaddr *)&client, cl);
 				}
-				continue;
-			}
+				if (qn < 12 || (pkt_buf[2] & 0x80U))
+					continue;
 
-			pid_t p = fork();
-			if (p == 0) {
-				signal(SIGTERM, SIG_DFL);
-				signal(SIGINT, SIG_DFL);
-				alarm(8);
-				close(tcp);
-				if (type) {
-					close(udp);
-					tcp_worker(c, s);
-					close(s);
-				} else {
-					udp_worker(c, udp, udp_q, (size_t)n, &client, cl);
-					close(udp);
+				char host[254] = { 0 };
+				uint16_t qtype = 0;
+				size_t qend = 0;
+				int parsed = (parse_question(pkt_buf, (size_t)qn, host, &qtype, &qend) == 0);
+
+				/* ~150 ns O(1) SE-DDR AdBlock check: 0 fork, 0 socket, instant reply! */
+				if (parsed && ab_check_domain(&ab, c, host)) {
+					ab_telemetry_bump(&ab, 1, 0, 0, host);
+					size_t sn = synth_adblock_reply(c, pkt_buf, qend, qtype, rep_buf, UDP_BUF_SIZE);
+					if (sn > 0)
+						(void)sendto(udp, rep_buf, sn, MSG_NOSIGNAL,
+							     (struct sockaddr *)&client, cl);
+					continue;
 				}
-				free(udp_q);
-				free(udp_err);
-				free(c);
-				_exit(0);
+
+				int direct = parsed && matches_direct(c, host);
+
+				/* Smart IPv6 AAAA + HTTPS/SVCB ipv6hint NODATA shield (G-050..G-052) */
+				if (parsed && c->aaaa_filter && !direct && !matches_builtin_aaaa_keep(host) &&
+				    (qtype == 28U || qtype == 64U || qtype == 65U)) {
+					ab_telemetry_bump(&ab, 0, 0, 1, NULL);
+					size_t sn = synth_nodata(pkt_buf, qend, rep_buf, UDP_BUF_SIZE);
+					if (sn > 0)
+						(void)sendto(udp, rep_buf, sn, MSG_NOSIGNAL,
+							     (struct sockaddr *)&client, cl);
+					continue;
+				}
+
+				ab_telemetry_bump(&ab, 0, direct, 0, NULL);
+
+				/* Find free UDP transaction slot */
+				size_t slot;
+				for (slot = 0; slot < MAX_UDP_TX; slot++) {
+					if (!tx_pool[slot].active)
+						break;
+				}
+				if (slot == MAX_UDP_TX) {
+					size_t slen = synth_servfail(pkt_buf, (size_t)qn, rep_buf, UDP_BUF_SIZE);
+					if (slen > 0)
+						(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+							     (struct sockaddr *)&client, cl);
+					continue;
+				}
+
+				const struct endpoint *target = direct ? &c->direct : &c->upstream;
+				int ufd = open_socket_af(target->af, SOCK_DGRAM);
+				if (ufd < 0)
+					continue;
+				int fl = fcntl(ufd, F_GETFL, 0);
+				if (fl < 0 || fcntl(ufd, F_SETFL, fl | O_NONBLOCK) < 0 ||
+				    connect(ufd, (const struct sockaddr *)&target->ss, target->slen) != 0) {
+					close(ufd);
+					size_t slen = synth_servfail(pkt_buf, (size_t)qn, rep_buf, UDP_BUF_SIZE);
+					if (slen > 0)
+						(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+							     (struct sockaddr *)&client, cl);
+					continue;
+				}
+
+				struct udp_tx *tx = &tx_pool[slot];
+				tx->client_txid = be16(pkt_buf);
+				tx->up_txid = ++tx_seq;
+				tx->qtype = qtype;
+				tx->is_direct = direct;
+				tx->client_addr = client;
+				tx->client_len = cl;
+				tx->qlen = (size_t)qn;
+				memcpy(tx->qbuf, pkt_buf, (size_t)qn);
+				if (parsed)
+					strcpy(tx->qname, host);
+				else
+					tx->qname[0] = '\0';
+
+				/* Rewrite upstream TXID */
+				pkt_buf[0] = (unsigned char)(tx->up_txid >> 8);
+				pkt_buf[1] = (unsigned char)tx->up_txid;
+
+				if (send(ufd, pkt_buf, (size_t)qn, MSG_NOSIGNAL) != qn) {
+					close(ufd);
+					size_t slen = synth_servfail(tx->qbuf, tx->qlen, rep_buf, UDP_BUF_SIZE);
+					if (slen > 0)
+						(void)sendto(udp, rep_buf, slen, MSG_NOSIGNAL,
+							     (struct sockaddr *)&client, cl);
+					continue;
+				}
+
+				tx->up_fd = ufd;
+				tx->deadline_ms = mono_ms() + UDP_TX_TIMEOUT_MS;
+				tx->active = 1;
 			}
-			if (p > 0) {
-				children[slot] = p;
-			} else if (!type) {
-				size_t len = servfail(udp_q, (size_t)n, udp_err, UDP_BUF_SIZE);
-				if (len > 0)
-					(void)sendto(udp, udp_err, len, MSG_NOSIGNAL, (struct sockaddr *)&client, cl);
+		}
+
+		/* 3. Handle inbound TCP DNS connections */
+		if (pfds[1].revents & POLLIN) {
+			int cs = accept(tcp, NULL, NULL);
+			if (cs >= 0) {
+				set_cloexec(cs);
+				int w = spawn_limited_worker(children);
+				if (w == 0) {
+					close(udp);
+					close(tcp);
+					for (size_t j = 0; j < MAX_UDP_TX; j++)
+						udp_tx_close(&tx_pool[j]);
+					tcp_stream_worker(c, &ab, cs);
+					close(cs);
+					ab_runtime_close(&ab);
+					free(tx_pool);
+					free(pkt_buf);
+					free(rep_buf);
+					free(c);
+					_exit(0);
+				}
+				close(cs);
 			}
-			if (type)
-				close(s);
 		}
 	}
 
-	unlink(READY);
+	unlink(get_ready_path());
+	for (size_t i = 0; i < MAX_UDP_TX; i++)
+		udp_tx_close(&tx_pool[i]);
 	for (size_t i = 0; i < MAX_CHILDREN; i++) {
 		if (children[i])
 			kill(children[i], SIGTERM);
@@ -955,8 +1913,10 @@ out:
 		close(udp);
 	if (tcp >= 0)
 		close(tcp);
-	free(udp_q);
-	free(udp_err);
+	ab_runtime_close(&ab);
+	free(tx_pool);
+	free(pkt_buf);
+	free(rep_buf);
 	free(c);
 	return ret;
 }

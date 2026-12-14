@@ -35,24 +35,25 @@ return view.extend({
 			E('p', _('The router checks the firmware in slot %d (%s). If it is intact, the router restarts into it. Nothing is erased.')
 				.format(other.slot, other.version)),
 			E('p', _('The web interface of that system may be at a different address.')),
-			E('div', { 'class': 'right' }, [
+			E('div', { 'class': 'button-row' }, [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': ui.hideModal
 				}, _('Cancel')),
-				' ',
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-negative important',
 					'click': ui.createHandlerFn(this, 'doSwitch', other)
 				}, _('Switch and reboot'))
 			])
-		]);
+		], 'cbi-modal');
 	},
 
 	doSwitch: function(other) {
 		ui.showModal(_('Switch firmware slot'), [
 			E('p', { 'class': 'spinning' }, _('Checking the firmware…'))
-		]);
+		], 'cbi-modal');
 
 		return callSwitch(true, other.slot, other.serial).then(function(res) {
 			if (res.result !== 0) {
@@ -63,7 +64,7 @@ return view.extend({
 
 			ui.showModal(_('Rebooting…'), [
 				E('p', { 'class': 'spinning' }, _('The router is restarting into slot %d. This page does not reload by itself, because the other system may use a different address.').format(other.slot))
-			]);
+			], 'cbi-modal');
 		}).catch(function(err) {
 			ui.hideModal();
 			ui.addNotification(null, E('p', _('The router did not switch: %s').format(err.message || err)), 'danger');
@@ -106,6 +107,7 @@ return view.extend({
 		else
 			action = E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action important',
 					'click': ui.createHandlerFn(this, 'handleSwitch', other)
 				}, _('Switch to slot %d (%s) and reboot').format(other.slot, systemName(other.version)))

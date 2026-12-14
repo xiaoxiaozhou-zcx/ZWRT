@@ -44,8 +44,7 @@ int cmd_status_json(void)
 
 		cl_resp->version = ZTE_NPU_CTL_VERSION;
 		(void)zc_npu_ctl_ioctl(fd, ZTE_NPU_CTL_IOC_GET_CLIENTS, cl_resp);
-		if (fd < 999)
-			close(fd);
+		zc_npu_ctl_close(fd);
 	}
 
 	struct zc_oaf_catalog app_cat;

@@ -183,10 +183,9 @@ return view.extend({
 		o.depends('mode', 'proxy');
 
 		o = s.taboption('route', form.DummyValue, '_lan_hosts_pick', _('局域网设备快选'));
-		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends('mode', 'proxy');
-		o.cfgvalue = function(section_id) {
+		o.renderWidget = function(section_id) {
 			return api.renderLanHostQuickFill(section_id, 'backend_url', latestSt, true);
 		};
 
@@ -239,11 +238,10 @@ return view.extend({
 		o.depends('acl_mode', 'deny');
 
 		o = s.taboption('acl', form.DummyValue, '_acl_presets', _('快捷网段'));
-		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends('acl_mode', 'allow');
 		o.depends('acl_mode', 'deny');
-		o.cfgvalue = function(section_id) {
+		o.renderWidget = function(section_id) {
 			return api.renderAclPresetButtons(section_id, latestSt);
 		};
 
@@ -255,9 +253,21 @@ return view.extend({
 		o.depends('acl_mode', 'deny');
 
 		o = s.taboption('acl', form.Value, 'basic_auth', _('HTTP Basic 认证 (可选)'),
-			_('格式为 用户名:口令，留空则不启用网页口令校验。'));
+			_('格式为 用户名:口令（最长 160 字符），留空则不启用网页口令校验。'));
 		o.optional = true;
 		o.modalonly = true;
+		o.maxlength = 160;
+		o.validate = function(section_id, value) {
+			if (!value)
+				return true;
+			var v = String(value).trim();
+			if (v.length > 160)
+				return _('用户名:口令 总长度不能超过 160 个字符');
+			var idx = v.indexOf(':');
+			if (idx <= 0)
+				return _('格式必须为 用户名:口令（用户名不能为空）');
+			return true;
+		};
 
 		/* Tab 3: Advanced Backend Settings */
 		o = s.taboption('advanced', form.Value, 'host_override', _('回源 Host 策略'),

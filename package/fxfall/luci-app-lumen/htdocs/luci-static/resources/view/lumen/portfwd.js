@@ -161,11 +161,10 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.taboption('acl', form.DummyValue, '_acl_presets', _('快捷网段'));
-		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends('acl_mode', 'allow');
 		o.depends('acl_mode', 'deny');
-		o.cfgvalue = function(section_id) {
+		o.renderWidget = function(section_id) {
 			return api.renderAclPresetButtons(section_id, latestSt);
 		};
 

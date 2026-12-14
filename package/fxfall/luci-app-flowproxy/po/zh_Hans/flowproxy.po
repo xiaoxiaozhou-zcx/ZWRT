@@ -4,6 +4,18 @@ msgstr ""
 "Project-Id-Version: luci-app-flowproxy\n"
 "Language: zh_Hans\n"
 
+msgid "%d %s ranges"
+msgstr "%d 个 %s 网段"
+
+msgid "%d IPv4 / %d IPv6 ranges"
+msgstr "%d 个 IPv4 / %d 个 IPv6 网段"
+
+msgid "%d IPv4 ranges"
+msgstr "%d 个 IPv4 网段"
+
+msgid "%d block rules / %d whitelist (%s)"
+msgstr "%d 条拦截规则 / %d 条白名单（%s）"
+
 msgid "(%d lines)"
 msgstr "(%d 行)"
 
@@ -12,6 +24,18 @@ msgstr "(未知)"
 
 msgid "(no content / table not loaded)"
 msgstr "(无内容 / 列表未加载)"
+
+msgid "(not downloaded yet)"
+msgstr "（尚未下载）"
+
+msgid "A valid non-loopback proxy server IPv6 address is required in IPv6 divert mode."
+msgstr "开启 IPv6 双栈分流模式时，必须填写有效的非回环旁路网关 IPv6 地址。"
+
+msgid "AAAA filtered: %d"
+msgstr "AAAA 已过滤：%d"
+
+msgid "ARP / NDP / Ping (L2/L3, universal for transparent gateways)"
+msgstr "ARP / NDP / Ping 二层/三层探测（推荐，兼容所有双栈旁路由）"
 
 msgid "ARP / Ping (L2/L3, universal for transparent gateways)"
 msgstr "ARP / Ping 二层/三层探测（推荐，兼容所有旁路由）"
@@ -25,17 +49,47 @@ msgstr "ARP / Ping 探测二层/三层可达性，无需旁路由开放局域网
 msgid "Action"
 msgstr "动作"
 
+msgid "AdBlock"
+msgstr "去广告"
+
+msgid "AdBlock Engine Status"
+msgstr "去广告引擎状态"
+
+msgid "AdBlock: %d blocked"
+msgstr "去广告已拦截：%d"
+
+msgid "Add Selected"
+msgstr "导入所选设备"
+
 msgid "Add rule"
 msgstr "添加规则"
+
+msgid "Added %d device entries to @%s. Click \"Save & Apply\" to activate."
+msgstr "已添加 %d 条设备记录到 @%s，请点击“保存并应用”生效。"
 
 msgid "Advanced"
 msgstr "高级"
 
+msgid "All TCP & UDP ports"
+msgstr "全部 TCP 与 UDP 端口"
+
+msgid "Allow (Whitelist)"
+msgstr "加入白名单"
+
+msgid "Always enabled (highest slow-path efficiency)"
+msgstr "始终启用（最高慢径包转发效率）"
+
 msgid "Apple services"
 msgstr "苹果服务"
 
+msgid "Auto (enable when per-rule debug counters are off, recommended)"
+msgstr "自动（未开启逐包调试计数器时默认启用，推荐）"
+
 msgid "Auto detect"
 msgstr "自动检测"
+
+msgid "Auto-enable ZTE NPU hardware flow offload"
+msgstr "自动联动开启 ZTE NPU 硬件流表卸载"
 
 msgid "Automatic fallback is disabled"
 msgstr "自动回退已关闭"
@@ -43,11 +97,38 @@ msgstr "自动回退已关闭"
 msgid "Automatic scheduled update"
 msgstr "启用定时自动更新"
 
+msgid "Automatically enables fw4 hardware flow offloading when ZTE NPU silicon is ready so direct IPv4/IPv6 flows and sidecar WAN tunnels run at 2.5G/10G wire speed."
+msgstr "检测到 ZTE NPU 就绪时自动联动开启 fw4 硬件流量卸载，使国内双栈直连流与旁路由 WAN 加密隧道跑满 2.5G/10G 0-CPU 线速。"
+
+msgid "BLOCKED (rule: %s · %s)"
+msgstr "已拦截（命中规则：%s · %s）"
+
+msgid "Blacklist mode (selected devices bypass directly via NPU)"
+msgstr "黑名单模式（名单内设备直接走主路由 NPU 硬直连）"
+
+msgid "Block proxied QUIC (UDP/443)"
+msgstr "阻断代理流 QUIC (UDP/443)"
+
+msgid "Blocked Domain"
+msgstr "被拦截域名"
+
+msgid "Blocked queries: %d / %d"
+msgstr "累计拦截查询：%d / %d"
+
+msgid "Blocked query response"
+msgstr "广告域名拦截响应方式"
+
 msgid "Bundled rules"
 msgstr "内置规则"
 
 msgid "Bypass the NAS for the IPv4 ranges in the Apple service list. Rules update daily. Existing manual IP and domain bypass rules remain independent when this switch is off."
 msgstr "苹果服务列表中的 IPv4 网段在路由器直连，不经过 NAS，每天自动更新。关闭此开关后，已有的手动 IP 和域名直连规则仍独立生效。"
+
+msgid "Bypass the proxy for Apple IPv4/IPv6 ranges via NPU hardware offload."
+msgstr "Apple 服务双栈 IPv4/IPv6 网段直接在主路由经 NPU 硬件加速转发。"
+
+msgid "Bypass the proxy for Microsoft 365 Worldwide and China IPv4/IPv6 ranges."
+msgstr "Microsoft 365 全球及中国区双栈 IPv4/IPv6 网段直接在主路由经 NPU 硬件加速转发。"
 
 msgid "Cancel"
 msgstr "取消"
@@ -61,14 +142,29 @@ msgstr "数据集状态"
 msgid "Choose a FlowProxy JSON backup smaller than 1 MiB."
 msgstr "请选择不超过 1 MiB 的 FlowProxy JSON 配置备份。"
 
+msgid "Choose a FlowProxy JSON backup smaller than 2 MiB."
+msgstr "请选择小于 2 MiB 的 FlowProxy JSON 备份文件。"
+
 msgid "Choose backup and import"
 msgstr "选择备份并导入"
+
+msgid "Clamp TCP MSS to route MTU"
+msgstr "自动钳制分流 TCP MSS 至路径 MTU"
 
 msgid "Clear Logs"
 msgstr "清空日志"
 
 msgid "Clear logs?"
 msgstr "确定要清空日志吗？"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Common Web ports only (80, 443, 8080, 8443 — P2P/BT direct via NPU)"
+msgstr "仅常用网页端口（80, 443, 8080, 8443 —— BT/PT 高端口直入 NPU 硬加速）"
+
+msgid "Compiles multi-format adblists into a pruned 64-bit hash table inside ZTE SE-DDR reserved memory (0 KiB Linux heap / 0 dnsmasq bloat, ~150 ns lookup)."
+msgstr "将多格式 adblist 剪枝编译为 64 位开放寻址哈希表并驻留于 ZTE SE-DDR 物理保留内存（0 KiB 系统内存占用、零 dnsmasq 膨胀、~150 ns 极速响应）。"
 
 msgid "Configuration export failed."
 msgstr "导出配置失败。"
@@ -78,6 +174,9 @@ msgstr "导入配置失败。"
 
 msgid "Configuration imported and applied successfully."
 msgstr "配置已导入并成功应用。"
+
+msgid "Conntrack first-packet memoization"
+msgstr "连接跟踪首包标记记忆化"
 
 msgid "Consecutive failures before fallback"
 msgstr "连续失败多少次后回退"
@@ -97,14 +196,41 @@ msgstr "计数器"
 msgid "Current Status"
 msgstr "当前状态"
 
+msgid "Custom Apple IP list URL"
+msgstr "自定义 Apple IP 列表地址"
+
+msgid "Custom Microsoft 365 IP list URL"
+msgstr "自定义 Microsoft 365 IP 列表地址"
+
+msgid "Custom adblist subscription URLs"
+msgstr "自定义 adblist 规则订阅地址"
+
+msgid "Custom blocked domains"
+msgstr "自定义黑名单域名"
+
+msgid "Custom destination port list"
+msgstr "自定义代理目标端口"
+
 msgid "Custom nftables sets"
 msgstr "自定义 nftables 集合"
+
+msgid "Custom proxied ports"
+msgstr "自定义代理端口列表"
+
+msgid "Custom whitelisted domains"
+msgstr "自定义白名单放行域名"
+
+msgid "DNS & Filter Bridge"
+msgstr "DNS 与过滤引擎"
 
 msgid "DNS Redirection"
 msgstr "DNS 转发"
 
 msgid "Daily (every 24 hours)"
 msgstr "每日（每 24 小时）"
+
+msgid "Default: Official endpoints.office.com (Worldwide + China JSON)"
+msgstr "默认：微软官方 endpoints.office.com（全球 + 中国区双栈 JSON）"
 
 msgid "Device check is failing; waiting for the failure threshold"
 msgstr "设备检测失败，尚未达到回退次数"
@@ -121,8 +247,17 @@ msgstr "设备失联，已回退直连"
 msgid "Direct Apple service IP ranges"
 msgstr "苹果服务 IP 段直连"
 
+msgid "Direct Bypass IPv4 List (@no_proxy_src_ip_v4)"
+msgstr "直连豁免源 IPv4 名单 (@no_proxy_src_ip_v4)"
+
+msgid "Direct Bypass MAC List (@no_proxy_src_mac)"
+msgstr "直连豁免设备 MAC 名单 (@no_proxy_src_mac)"
+
 msgid "Direct Microsoft service IP ranges (Microsoft 365)"
 msgstr "微软服务 IP 段直连（Microsoft 365）"
+
+msgid "Direct connection (disabled)"
+msgstr "不使用镜像（直连下载）"
 
 msgid "Direct domain DNS server"
 msgstr "域名直连 DNS 服务器"
@@ -133,8 +268,17 @@ msgstr "域名直连状态"
 msgid "Disabled"
 msgstr "已禁用"
 
+msgid "Disabled (evaluate all sets on every non-offloaded packet)"
+msgstr "关闭（对每个未卸载报文逐包匹配全部集合）"
+
+msgid "Disabled or DNS bridge inactive"
+msgstr "未启用或 DNS 桥未激活"
+
 msgid "Disabled or no domain rules configured"
 msgstr "未启用或尚未填写域名规则"
+
+msgid "Domain diagnostic test"
+msgstr "域名拦截实时诊断"
 
 msgid "DomainKeyword"
 msgstr "域名关键词（DomainKeyword）"
@@ -151,11 +295,29 @@ msgstr "下载配置备份"
 msgid "Download failed"
 msgstr "下载失败"
 
+msgid "Download or validation failed; existing rules preserved."
+msgstr "下载或校验失败；已保留现有有效规则。"
+
+msgid "Downloading adblist feeds, pruning subdomains and compiling into SE-DDR..."
+msgstr "正在下载去广告订阅、剪枝冗余子域并编译写入 SE-DDR……"
+
+msgid "Downloading and verifying Apple / Microsoft 365 IP ranges..."
+msgstr "正在下载并校验 Apple / Microsoft 365 服务 IP 网段……"
+
 msgid "Downloading chnroute data..."
 msgstr "正在下载数据集..."
 
+msgid "Downloading, validating and reloading @%s..."
+msgstr "正在下载、校验并热重载 @%s……"
+
 msgid "Downloading, validating and reloading chnroute data..."
 msgstr "正在下载、校验并热重载数据集..."
+
+msgid "Downloading, validating and reloading rules..."
+msgstr "正在下载、校验并热重载规则……"
+
+msgid "Drops UDP/443 only for foreign proxied flows so browsers instantaneously switch to TCP/443 TLS; domestic direct QUIC remains hardware-offloaded."
+msgstr "仅对走旁路由的国外流量阻断 UDP/443，促使浏览器毫秒级回退 TCP/443 TLS 以避免旁路由 UDP 降速；国内直连 QUIC 不受影响并保持硬件卸载。"
 
 msgid "Element Type"
 msgstr "元素类型"
@@ -164,10 +326,16 @@ msgid "Elements"
 msgstr "元素列表"
 
 msgid "Enable FlowProxy"
-msgstr "启用代理分流"
+msgstr "启用 FlowProxy"
+
+msgid "Enable HW Offload"
+msgstr "开启硬件流表加速"
 
 msgid "Enable direct domains"
 msgstr "启用域名直连（绕过 NAS）"
+
+msgid "Enable ultra-low-overhead AdBlock"
+msgstr "启用极低开销 SE-DDR 去广告"
 
 msgid "Enabled"
 msgstr "已启用"
@@ -187,11 +355,17 @@ msgstr "期望值: %s"
 msgid "Export configuration"
 msgstr "导出配置"
 
+msgid "Export saved settings, dual-stack rules, custom URLs, AdBlock settings and referenced list files."
+msgstr "导出已保存的全局设置、双栈分流规则、自定义更新 URL、去广告配置及关联名单文件。"
+
 msgid "Export saved settings, ordered rules, device/IP/port lists, direct domains and referenced list files. Temporary DNS backups and connection caches are excluded."
 msgstr "导出已保存的设置、规则顺序、设备/IP/端口名单、直连域名及所引用的名单文件。不包含临时 DNS 备份与连接缓存。"
 
 msgid "Failed to restart FlowProxy service."
 msgstr "重启 FlowProxy 服务失败。"
+
+msgid "Failed to start background update."
+msgstr "无法启动后台更新任务。"
 
 msgid "Failed to start the update."
 msgstr "无法启动更新。"
@@ -209,7 +383,7 @@ msgid "File Path"
 msgstr "文件路径"
 
 msgid "FlowProxy"
-msgstr "代理分流"
+msgstr "FlowProxy"
 
 msgid "FlowProxy is stopped"
 msgstr "FlowProxy 已停止"
@@ -220,14 +394,32 @@ msgstr "FlowProxy 服务重启成功。"
 msgid "Force upstream DNS to proxy server"
 msgstr "强制上游 DNS 为代理服务器"
 
+msgid "Full Dual-Stack Diversion (IPv4 + IPv6 sidecar gateway)"
+msgstr "完整双栈分流（IPv4 + IPv6 双栈旁路网关）"
+
 msgid "Generated Config"
 msgstr "生成的配置"
+
+msgid "GitHub mirror acceleration prefix"
+msgstr "GitHub 镜像加速前缀"
+
+msgid "Global mode (divert all LAN devices except bypass rules)"
+msgstr "全局模式（除豁免名单外，局域网设备均参与分流）"
+
+msgid "Grant access to FlowProxy configuration"
+msgstr "授予 FlowProxy 配置访问权限"
 
 msgid "Health check interval (seconds)"
 msgstr "检测间隔（秒）"
 
 msgid "Healthy"
 msgstr "检测正常"
+
+msgid "Hostname"
+msgstr "主机名"
+
+msgid "IPv6 strategy & NPU fastpath"
+msgstr "IPv6 分流策略与 NPU 加速"
 
 msgid "Import and apply"
 msgstr "导入并应用"
@@ -238,26 +430,53 @@ msgstr "导入配置"
 msgid "Import is still running. Check the service status before retrying."
 msgstr "导入仍在进行，请检查服务状态后再重试。"
 
+msgid "Import replaces all saved FlowProxy settings, rules and lists (compatible with v1 and v2 backups). Rules are validated first; an apply failure restores the previous configuration."
+msgstr "导入将替换已保存的 FlowProxy 设置、规则与名单（兼容 v1 与 v2 备份格式）。系统会先预检语法，若应用失败将自动回滚原配置。"
+
 msgid "Import replaces all saved FlowProxy settings, rules and lists, including its enable switch. Unsaved page changes will be discarded. Rules are validated first; an apply failure restores the previous configuration."
 msgstr "导入将替换全部已保存的 FlowProxy 设置、规则和名单，包括启用开关，并丢弃页面未保存的修改。先校验规则；应用失败时恢复原配置。"
 
 msgid "Imported rules"
 msgstr "导入的规则"
 
+msgid "Intercept LAN port 53 DNS"
+msgstr "透明接管局域网 53 端口 DNS"
+
+msgid "Invalid AdBlock subscription URL."
+msgstr "无效的去广告规则订阅 URL。"
+
+msgid "Invalid HTTP/HTTPS download URL."
+msgstr "无效的 HTTP/HTTPS 下载 URL。"
+
 msgid "Invalid IPv4 address or CIDR"
 msgstr "无效的 IPv4 地址或 CIDR"
+
+msgid "Invalid IPv6 address or CIDR"
+msgstr "无效的 IPv6 地址或 CIDR"
 
 msgid "Invalid MAC address"
 msgstr "无效的 MAC 地址"
 
+msgid "Invalid domain"
+msgstr "域名格式无效"
+
 msgid "Invalid port or range"
 msgstr "无效的端口或端口范围"
+
+msgid "LAN device diversion mode"
+msgstr "局域网设备分流模式"
 
 msgid "Last updated"
 msgstr "上次更新"
 
 msgid "Last verified"
 msgstr "上次校验"
+
+msgid "Leave empty to query official Microsoft 365 JSON endpoints, or enter a custom JSON / Clash .list / CIDR URL."
+msgstr "留空直接拉取微软官方 Microsoft 365 JSON 接口，也可填写自定义 JSON / Clash .list / 纯 CIDR 列表地址。"
+
+msgid "Leave empty to use the default Apple feed, or specify any custom Clash .list / plain CIDR URL."
+msgstr "留空使用内置默认源，也可填写任意自定义 Clash .list 或纯 CIDR 列表 URL。"
 
 msgid "Lists"
 msgstr "名单"
@@ -275,7 +494,10 @@ msgid "Logs"
 msgstr "日志"
 
 msgid "LuCI Support for FlowProxy Traffic Diversion"
-msgstr "LuCI 支持 FlowProxy 流量分流"
+msgstr "FlowProxy NPU 智能流量分流与去广告网关"
+
+msgid "Maps unused Slice 6 (0x91000000 + 28 MiB) physical reserved memory for AdBlock hash tables and telemetry with zero Linux RAM usage."
+msgstr "映射空闲 SE-DDR Slice 6（0x91000000 + 28 MiB）物理保留内存承载去广告哈希表与遥测计数，实现零系统内存占用。"
 
 msgid "Master switch updated."
 msgstr "总开关状态已更新。"
@@ -286,8 +508,14 @@ msgstr "匹配类型"
 msgid "Match Value"
 msgstr "匹配值"
 
+msgid "Matches the domain itself and all subdomains (O(1) hash lookup)."
+msgstr "匹配域名本身及全部子域名（O(1) 哈希查找）。"
+
 msgid "Matches the domain itself and all subdomains, for example example.com and tracker.example.com."
 msgstr "匹配域名本身及全部子域名，例如 example.com 和 tracker.example.com。"
+
+msgid "Matching domains are resolved directly and their IPv4/IPv6 addresses enter NPU direct fastpath."
+msgstr "匹配域名由路由器直接解析，解析出的 IPv4/IPv6 地址自动进入主路由 NPU 硬件直连快径。"
 
 msgid "Matching domains are resolved directly by the router. Their IPv4 addresses bypass the NAS. Cached addresses are restored on reload. Devices must use the router DNS; shared CDN addresses can also bypass the proxy."
 msgstr "匹配域名由路由器直接解析，其 IPv4 流量绕过 NAS；重载自动恢复已缓存地址。设备需使用路由器 DNS，共享同一 CDN 地址的其他域名也可能直连。"
@@ -301,11 +529,56 @@ msgstr "微软 Microsoft 365 服务"
 msgid "Monthly (every 30 days)"
 msgstr "每月（每 30 天）"
 
+msgid "NPU & Hardware Offload"
+msgstr "NPU 与硬件卸载"
+
+msgid "NPU-accelerated traffic diversion and zero-overhead SE-DDR DNS/AdBlock gateway. Changes take effect automatically upon clicking \"Save & Apply\"."
+msgstr "深度协同 ZTE NPU 硬件流表与 SE-DDR 保留内存的智能流量分流及零开销去广告网关。点击“保存并应用”后配置自动生效。"
+
+msgid "NXDOMAIN (recommended, stops client retries immediately)"
+msgstr "NXDOMAIN（推荐，令客户端立即停止重试）"
+
+msgid "Native IPv6 Direct (100% ZTE NPU 2.5G/10G HW offload, default)"
+msgstr "原生 IPv6 全直连（100% 走 ZTE NPU 2.5G/10G 硬卸载，默认）"
+
 msgid "Network interface"
 msgstr "网络接口"
 
+msgid "No active LAN hosts found in DHCP or neighbor tables."
+msgstr "当前在 DHCP 租约或邻居表中未发现活跃局域网设备。"
+
+msgid "No blocked domains recorded in the ring buffer yet."
+msgstr "拦截采样环中暂未记录到被拦截域名。"
+
+msgid "Not compiled yet"
+msgstr "尚未编译加载"
+
+msgid "Null IP (0.0.0.0 for A / :: for AAAA)"
+msgstr "空 IP 地址（A 记录返回 0.0.0.0 / AAAA 返回 ::）"
+
+msgid "Online sync"
+msgstr "在线同步"
+
+msgid "Optional mirror prefix applied strictly to github.com and raw.githubusercontent.com rule downloads (Apple, Chnroute, AdBlock)."
+msgstr "可选镜像前缀，严格仅对 github.com 与 raw.githubusercontent.com 的规则下载（Apple、Chnroute、去广告订阅）自动叠加加速。"
+
+msgid "PASS (not blocked)"
+msgstr "正常放行（未命中拦截规则）"
+
 msgid "Periodically download to a temporary file, validate CIDRs and nftables syntax, atomically replace the list, and hot-reload the live nftables set without interrupting connections."
 msgstr "定期下载到临时文件，校验 CIDR 与 nftables 语法通过后原子替换现有列表，并在不中断连接的情况下热重载运行中的 nftables 集合。"
+
+msgid "Periodically download, validate CIDRs and nftables syntax, atomically replace the list, and hot-reload without interrupting connections."
+msgstr "定期后台下载并校验 CIDR 与 nftables 语法，原子替换列表并热重载运行中集合，全程不中断已有连接。"
+
+msgid "Pick LAN Devices"
+msgstr "选择局域网在线设备"
+
+msgid "Pick from online LAN devices..."
+msgstr "从在线局域网设备中勾选……"
+
+msgid "Please set both File Path and Download URL first."
+msgstr "请先填写文件路径与下载地址。"
 
 msgid "Please set download_url first"
 msgstr "请先设置下载 URL"
@@ -313,14 +586,26 @@ msgstr "请先设置下载 URL"
 msgid "Pre-routing"
 msgstr "前置分流"
 
+msgid "Prevents PMTU blackholes when LAN clients (MTU 1500) forward through a sidecar over PPPoE WAN (MTU 1492)."
+msgstr "消除局域网终端（MTU 1500）经旁路由在 PPPoE 拨号出口（MTU 1492）转发时的 PMTU 分片黑洞。"
+
 msgid "Preview"
 msgstr "预览"
 
 msgid "Probe timeout (seconds)"
 msgstr "单次检测超时（秒）"
 
+msgid "Proxied destination ports"
+msgstr "代理目标端口范围"
+
 msgid "Proxy SOCKS port"
 msgstr "代理 SOCKS 端口"
+
+msgid "Proxy Whitelist IPv4 List (@proxy_src_ip_v4)"
+msgstr "仅代理源 IPv4 白名单 (@proxy_src_ip_v4)"
+
+msgid "Proxy Whitelist MAC List (@proxy_src_mac)"
+msgstr "仅代理设备 MAC 白名单 (@proxy_src_mac)"
 
 msgid "Proxy internet check is failing; waiting for the failure threshold"
 msgstr "代理外网检测失败，尚未达到回退次数"
@@ -337,14 +622,38 @@ msgstr "代理服务器 DNS 端口"
 msgid "Proxy server IP address"
 msgstr "代理服务器 IP 地址"
 
+msgid "Proxy server IPv4 address"
+msgstr "旁路网关 IPv4 地址"
+
+msgid "Proxy server IPv4 address is required when FlowProxy is enabled."
+msgstr "启用 FlowProxy 时必须填写旁路网关 IPv4 地址。"
+
+msgid "Proxy server IPv6 address"
+msgstr "旁路网关 IPv6 地址"
+
 msgid "Proxy server interface"
 msgstr "代理服务器所在接口"
+
+msgid "Quick LAN device import"
+msgstr "局域网在线设备快捷导入"
 
 msgid "Quick add:"
 msgstr "快速添加预设："
 
+msgid "Quick device selector"
+msgstr "局域网设备快捷导入"
+
 msgid "RPC error: %s"
 msgstr "RPC 错误: %s"
+
+msgid "Recent Blocked / Whitelist"
+msgstr "查看最近拦截 / 一键加白"
+
+msgid "Recent Blocked Ad Domains"
+msgstr "最近拦截的广告域名"
+
+msgid "Redirects hardcoded LAN DNS queries (8.8.8.8:53) to router DNS while automatically exempting the sidecar gateway itself to prevent loops."
+msgstr "将局域网终端硬编码的外部 DNS（如 8.8.8.8:53）透明重定向至主路由 DNS，确保域名直连与去广告生效，并自动豁免旁路由自身防止回环。"
 
 msgid "Refresh Logs"
 msgstr "刷新日志"
@@ -358,6 +667,9 @@ msgstr "重启"
 msgid "Restarting FlowProxy service..."
 msgstr "正在重启 FlowProxy 服务..."
 
+msgid "Restore direct routing and original router DNS when the sidecar device or DNS bridge is unavailable, and suppress ICMP Redirects so clients recover immediately."
+msgstr "当旁路由或路由器 DNS 桥失联时自动恢复主路由直连与原始 DNS，并抑制 ICMP Redirect 污染以确保终端毫秒级无感回退。"
+
 msgid "Restore direct routing and the original router DNS when the sidecar proxy device or required router DNS bridge is unavailable. Resume diversion automatically after recovery."
 msgstr "当旁路由代理设备或必要的路由器 DNS 桥失联时，自动恢复直连路由及原始 DNS；恢复正常后自动重新启用分流。"
 
@@ -367,14 +679,29 @@ msgstr "路由器 DNS 分流"
 msgid "Routing Table ID"
 msgstr "路由表 ID"
 
+msgid "Routing Table IDs 0, 253, 254, and 255 are reserved by Linux kernel."
+msgstr "路由表 ID 0、253、254、255 为 Linux 内核保留表号，不可使用。"
+
 msgid "Rule Priority"
 msgstr "策略路由优先级"
 
 msgid "Rules"
 msgstr "规则"
 
+msgid "Running; %d cached IPv4 / %d cached IPv6 addresses"
+msgstr "运行中；已缓存 %d 个 IPv4 / %d 个 IPv6 地址"
+
 msgid "Running; %d cached IPv4 addresses"
 msgstr "运行中；已缓存 %d 个 IPv4 地址"
+
+msgid "SE-DDR Arena (%d KB · 0 Linux RAM)"
+msgstr "SE-DDR 保留内存池（%d KB · 0 系统内存）"
+
+msgid "SE-DDR Reserved Memory (0 KiB Linux RAM)"
+msgstr "SE-DDR 物理保留内存（0 KiB 系统内存占用）"
+
+msgid "Scanning DHCP leases, ARP and IPv6 neighbor tables..."
+msgstr "正在扫描 DHCP 租约、ARP 与 IPv6 邻居表……"
 
 msgid "Service IP rules"
 msgstr "服务 IP 规则状态"
@@ -385,8 +712,29 @@ msgstr "集合类型不匹配: 期望 %s, 实际为 %s"
 msgid "Settings"
 msgstr "设置"
 
+msgid "Smart Dual-Stack (Keep CN IPv6 NPU Direct / Filter Proxy AAAA & HTTPS)"
+msgstr "智能双栈（保留国内 IPv6 NPU 硬直连 / 过滤国外 AAAA 与 HTTPS 提示）"
+
+msgid "Smart Dual-Stack keeps native IPv6 hardware acceleration for domestic traffic while preventing foreign AAAA/HTTPS ipv6hint leaks on IPv4-only sidecars."
+msgstr "智能双栈模式在单栈 IPv4 旁路由下既能保留国内流量原生 IPv6 硬件加速，又能阻断国外域名 AAAA 与 HTTPS (QTYPE 65) ipv6hint 旁路直连泄露。"
+
+msgid "Standard Netfilter Fastpath (non-NPU target)"
+msgstr "标准 Netfilter 快径（非 ZTE NPU 平台）"
+
+msgid "Supports AdGuard/ABP (||domain^ & @@||allow^), hosts (0.0.0.0 domain), dnsmasq (address=/domain/), and plain domain-list formats."
+msgstr "原生支持 AdGuard/ABP（||domain^ 与 @@||allow^）、hosts（0.0.0.0 domain）、dnsmasq（address=/domain/）及纯域名列表四种格式混用。"
+
 msgid "TCP Matching Rules"
 msgstr "TCP 匹配规则列表"
+
+msgid "Target list:"
+msgstr "导入目标名单："
+
+msgid "Test AdBlock lookup"
+msgstr "查询去广告命中状态"
+
+msgid "Test Domain"
+msgstr "测试域名"
 
 msgid "Test HTTPS access through the proxy SOCKS5 port, using its current domain routing policies. If every probe URL fails repeatedly, restore direct routing. Direct fallback does not make blocked websites accessible."
 msgstr "通过代理 SOCKS5 端口检测 HTTPS 连通性，使用当前域名对应的策略组。所有检测地址连续失败时回退直连；直连后仍无法访问被屏蔽的网站。"
@@ -400,6 +748,9 @@ msgstr "代理服务器 IP 地址必须在本地网络接口的子网网段之�
 msgid "The proxy server IP address must be within the subnet of the selected interface (%s)."
 msgstr "代理服务器 IP 地址必须在所选网络接口的子网网段之内 (%s)。"
 
+msgid "Time"
+msgstr "时间"
+
 msgid "Traffic Mark"
 msgstr "流量标记"
 
@@ -412,8 +763,20 @@ msgstr "UDP 匹配规则列表"
 msgid "Unable to read the backup file."
 msgstr "无法读取备份文件。"
 
+msgid "Unsafe characters in match expression"
+msgstr "匹配表达式中包含不安全字符"
+
 msgid "Unsupported FlowProxy backup format/version."
 msgstr "不支持此 FlowProxy 备份格式或版本。"
+
+msgid "Up to five HTTPS URLs. Any successful response keeps diversion active; all URLs must fail to count a failed round. These checks cover the policies used by these domains, not every proxy group."
+msgstr "最多五个 HTTPS 地址。任一地址成功即保持分流，全部失败才计为一轮失败。仅检测这些域名所用的策略组，不能代表所有策略组。"
+
+msgid "Update & compile AdBlock rules"
+msgstr "更新并编译去广告规则"
+
+msgid "Update & hot-reload now"
+msgstr "立即更新并热重载"
 
 msgid "Update Chnroute"
 msgstr "立即更新数据集"
@@ -433,17 +796,29 @@ msgstr "已请求更新，状态会自动刷新；下载期间继续使用现有
 msgid "Update service IP rules"
 msgstr "更新服务 IP 规则"
 
+msgid "Update timed out; existing rules remain active."
+msgstr "后台更新等待超时；现有规则仍保持正常生效。"
+
+msgid "Updated"
+msgstr "更新时间"
+
+msgid "Updated and hot-reloaded successfully (%d active rules)."
+msgstr "规则已更新并热重载生效（共 %d 条有效规则）。"
+
 msgid "Updated and reloaded successfully (%d rules)."
 msgstr "数据集已更新并热重载成功（共 %d 条规则）。"
 
 msgid "Updated successfully."
 msgstr "数据集更新成功。"
 
+msgid "Updating Rules"
+msgstr "正在更新规则"
+
 msgid "Uploading configuration: %d%%"
 msgstr "正在上传配置：%d%%"
 
-msgid "Up to five HTTPS URLs. Any successful response keeps diversion active; all URLs must fail to count a failed round. These checks cover the policies used by these domains, not every proxy group."
-msgstr "最多五个 HTTPS 地址。任一地址成功即保持分流，全部失败才计为一轮失败。仅检测这些域名所用的策略组，不能代表所有策略组。"
+msgid "Use ZTE SE-DDR reserved memory arena"
+msgstr "启用 ZTE SE-DDR 物理保留内存池"
 
 msgid "Use an HTTPS URL without credentials or whitespace."
 msgstr "请输入不含账号密码或空白字符的 HTTPS 地址。"
@@ -454,14 +829,23 @@ msgstr "仅支持字母、数字、点、下划线和连字符。"
 msgid "Use the official Microsoft 365 Worldwide and China IPv4 ranges for Office, Outlook, OneDrive and Teams. Rules update daily; this does not bypass all Azure or all Microsoft domains."
 msgstr "采用 Microsoft 365 全球及中国区官方 IPv4 网段，覆盖 Office、Outlook、OneDrive、Teams，路由器直接转发，每天自动更新；不整体放行 Azure 或全部微软域名。"
 
+msgid "Use the sidecar Link-Local (fe80::...) or ULA (fd00::...) address so WAN PPPoE prefix rotation never interrupts IPv6 diversion."
+msgstr "建议填写旁路由的链路本地地址（fe80::...）或内网 ULA 地址（fd00::...），可彻底避免运营商 PPPoE 重拨更换 IPv6 前缀导致分流中断。"
+
 msgid "Use up to five HTTPS probe URLs without credentials or whitespace."
 msgstr "最多填写五个不含账号密码或空白字符的 HTTPS 检测地址。"
 
 msgid "Validating and applying configuration..."
 msgstr "正在校验并应用配置……"
 
+msgid "WHITELISTED (rule: %s)"
+msgstr "白名单放行（命中规则：%s）"
+
 msgid "Waiting for health checks"
 msgstr "等待健康检测"
+
+msgid "Warning: Prism is active simultaneously; disable one to avoid routing/DNS conflicts"
+msgstr "提示：检测到 Prism 正在同时运行，建议仅保留其一以避免策略路由与 DNS 冲突"
 
 msgid "Watchdog Status"
 msgstr "监控状态"
@@ -469,8 +853,20 @@ msgstr "监控状态"
 msgid "Weekly (every 7 days)"
 msgstr "每周（每 7 天）"
 
-msgid "%d IPv4 ranges"
-msgstr "%d 个 IPv4 网段"
+msgid "Whitelist mode (only selected devices use FlowProxy)"
+msgstr "白名单模式（仅名单内指定设备经过 FlowProxy 分流）"
+
+msgid "Whitelisted"
+msgstr "已加白"
+
+msgid "Whitelisted domains and their subdomains always bypass AdBlock, even if a parent domain is blocked by a subscription."
+msgstr "白名单域名及其所有子域名始终优先放行，即使其上级域名已被订阅规则封禁。"
+
+msgid "ZTE NPU Initializing"
+msgstr "ZTE NPU 初始化中"
+
+msgid "ZTE NPU Ready (%d HW flows)"
+msgstr "ZTE NPU 就绪（%d 条硬件流）"
 
 msgid "auto_generate"
 msgstr "自动生成"
@@ -479,7 +875,10 @@ msgid "checking..."
 msgstr "检测中..."
 
 msgid "chnroute_dst_ip_v4"
-msgstr "中国大陆 IP"
+msgstr "中国大陆 IPv4"
+
+msgid "chnroute_dst_ip_v6"
+msgstr "中国大陆 IPv6"
 
 msgid "degraded (direct fallback)"
 msgstr "已降级 (回退直连状态)"
@@ -489,6 +888,12 @@ msgstr "元素列表"
 
 msgid "enable protocol"
 msgstr "启用协议"
+
+msgid "fw4 HW Offload Active"
+msgstr "fw4 硬件加速已开启"
+
+msgid "fw4 HW Offload Off"
+msgstr "fw4 硬件加速未开启"
 
 msgid "loading logs..."
 msgstr "日志加载中..."
@@ -500,19 +905,25 @@ msgid "no logs available"
 msgstr "暂无日志内容"
 
 msgid "no_proxy_dst_ip_v4"
-msgstr "不代理的目标 IP"
+msgstr "直连豁免目标 IPv4"
+
+msgid "no_proxy_dst_ip_v6"
+msgstr "直连豁免目标 IPv6"
 
 msgid "no_proxy_dst_tcp_ports"
-msgstr "不代理的目标 TCP 端口"
+msgstr "直连豁免目标 TCP 端口"
 
 msgid "no_proxy_dst_udp_ports"
-msgstr "不代理的目标 UDP 端口"
+msgstr "直连豁免目标 UDP 端口"
 
 msgid "no_proxy_src_ip_v4"
-msgstr "不代理的源 IP"
+msgstr "直连豁免源 IPv4（黑名单）"
+
+msgid "no_proxy_src_ip_v6"
+msgstr "直连豁免源 IPv6（黑名单）"
 
 msgid "no_proxy_src_mac"
-msgstr "不代理的源 MAC"
+msgstr "直连豁免源 MAC（黑名单）"
 
 msgid "not enabled"
 msgstr "未启用"
@@ -524,7 +935,19 @@ msgid "paused (direct fallback)"
 msgstr "已暂停 (直连回退中)"
 
 msgid "private_dst_ip_v4"
-msgstr "私有 IP"
+msgstr "私有 IPv4 网段"
+
+msgid "private_dst_ip_v6"
+msgstr "私有与本地 IPv6 网段"
+
+msgid "proxy_src_ip_v4"
+msgstr "仅代理源 IPv4（白名单）"
+
+msgid "proxy_src_ip_v6"
+msgstr "仅代理源 IPv6（白名单）"
+
+msgid "proxy_src_mac"
+msgstr "仅代理源 MAC（白名单）"
 
 msgid "reset %s templates"
 msgstr "重置 %s 模版"
@@ -538,5 +961,11 @@ msgstr "运行中 - 已降级直连"
 msgid "stopped"
 msgstr "已停止"
 
+msgid "system default DNS"
+msgstr "系统默认 DNS"
+
 msgid "this will delete ALL current %s rules and generate default templates. are you sure?"
 msgstr "这将删除当前所有 %s 规则并加载推荐的默认模版。确定吗？"
+
+msgid "tmpfs Shared Memory"
+msgstr "tmpfs 共享内存映射"

@@ -710,8 +710,8 @@ return view.extend({
 			el.value = String(vid);
 			el.dispatchEvent(new Event('input', { bubbles: true }));
 			el.dispatchEvent(new Event('change', { bubbles: true }));
-			ui.addNotification(null, E('p', _('已将 VLAN %s 填入「%s」，点击下方「应用专网桥连」即可生效。').format(
-				String(vid), optionName === 'mcast_vlan' ? _('独立组播 VLAN ID') : _('IPTV 业务 VLAN ID'))));
+			ui.addTimeLimitedNotification(null, E('p', _('已将 VLAN %s 填入「%s」，点击下方「应用专网桥连」即可生效。').format(
+				String(vid), optionName === 'mcast_vlan' ? _('独立组播 VLAN ID') : _('IPTV 业务 VLAN ID'))), 3000, 'notice');
 		} else {
 			uci.set('zte_iptv', 'main', optionName, String(vid));
 		}
@@ -882,7 +882,7 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(self, function() {
 					return execIptvCtl('renew').then(function() {
-						ui.addNotification(null, E('p', _('已向 IPTV IPoE 接口发送 DHCP 重新拨号请求（含动态时间戳刷新）。')));
+						ui.addTimeLimitedNotification(null, E('p', _('已向 IPTV IPoE 接口发送 DHCP 重新拨号请求（含动态时间戳刷新）。')), 3000, 'notice');
 						return self.refreshStatus(false);
 					});
 				})
@@ -1261,10 +1261,10 @@ return view.extend({
 						dstArea.select();
 						if (navigator.clipboard && navigator.clipboard.writeText) {
 							navigator.clipboard.writeText(dstArea.value).then(function() {
-								ui.addNotification(null, E('p', _('已复制转换后的 M3U 列表到剪贴板。')));
+								ui.addTimeLimitedNotification(null, E('p', _('已复制转换后的 M3U 列表到剪贴板。')), 2500, 'notice');
 							});
 						} else {
-							ui.addNotification(null, E('p', _('已全选转换结果，可按 Ctrl+C / Cmd+C 复制。')));
+							ui.addTimeLimitedNotification(null, E('p', _('已全选转换结果，可按 Ctrl+C / Cmd+C 复制。')), 2500, 'notice');
 						}
 					}
 				}, _('复制转换结果')),
@@ -1310,7 +1310,7 @@ return view.extend({
 		return mapObj.save(function() {
 			uci.set(pkgName, 'main', 'enabled', '1');
 		}, true).then(function() {
-			ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, modalBody) ]);
+			ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, modalBody) ], 'cbi-modal');
 			/*
 			 * Commit only the target package via ubus uci.commit so rpcd flushes
 			 * its per-session delta (/var/run/rpcd/uci-<sid>/) into /etc/config/
@@ -1333,7 +1333,7 @@ return view.extend({
 					? ctlRes.restored_ports.join(', ') : _('无需迁移（端口已在 br-lan）');
 				noticeMsg = _('未勾选绑定物理 LAN 口，已将端口 [%s] 归还至 br-lan 并自动切换为「纯上游 IPoE 接入」。').format(rp2);
 			}
-			ui.addNotification(null, E('p', noticeMsg));
+			ui.addTimeLimitedNotification(null, E('p', noticeMsg), 3500, 'notice');
 			uci.unload(pkgName);
 			return Promise.all([
 				uci.load(pkgName),
@@ -1368,13 +1368,13 @@ return view.extend({
 		if (this.busyAction)
 			return;
 		this.busyAction = true;
-		ui.showModal(_('正在停用服务'), [ E('p', { 'class': 'spinning' }, _('正在停止守护进程并清理 fw4 动态规则，请稍候...')) ]);
+		ui.showModal(_('正在停用服务'), [ E('p', { 'class': 'spinning' }, _('正在停止守护进程并清理 fw4 动态规则，请稍候...')) ], 'cbi-modal');
 		execIptvCtl(ctlSubcmd).then(function() {
 			return revertPackageUci(pkgName);
 		}).then(function() {
 			ui.hideModal();
 			self.busyAction = false;
-			ui.addNotification(null, E('p', okMsg));
+			ui.addTimeLimitedNotification(null, E('p', okMsg), 3000, 'notice');
 			uci.unload(pkgName);
 			return Promise.all([ uci.load(pkgName), syncUiChangesIndicator() ]).then(function() {
 				return self.refreshStatus(false);
@@ -1403,7 +1403,7 @@ return view.extend({
 				E('li', {}, _('移除独立网桥 br-iptv、pon.<VLAN> 子接口、策略路由表与全部 zte_iptv_* 配置段；')),
 				E('li', {}, _('绝不污染用户原有的 lan / wan 网络设置。'))
 			]),
-			E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
+			E('div', { 'class': 'button-row' }, [
 				E('button', {
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
@@ -1418,7 +1418,7 @@ return view.extend({
 						self.busyAction = true;
 						ui.showModal(_('正在停用并归还端口'), [
 							E('p', { 'class': 'spinning' }, _('正在将端口归还至 br-lan 并清理专网配置，请稍候...'))
-						]);
+						], 'cbi-modal');
 						execIptvCtl('disable').then(function(res) {
 							return revertPackageUci('zte_iptv').then(function() { return res; });
 						}).then(function(res) {
@@ -1426,7 +1426,7 @@ return view.extend({
 							self.busyAction = false;
 							var restored = (res && Array.isArray(res.restored_ports) && res.restored_ports.length)
 								? res.restored_ports.join(', ') : _('无需迁移（端口已在 br-lan）');
-							ui.addNotification(null, E('p', _('已停用专网桥连，端口归还结果：%s。').format(restored)));
+							ui.addTimeLimitedNotification(null, E('p', _('已停用专网桥连，端口归还结果：%s。').format(restored)), 3500, 'notice');
 							uci.unload('zte_iptv');
 							return Promise.all([ uci.load('zte_iptv'), syncUiChangesIndicator() ]).then(function() {
 								var reloadMap = self.bridgeMap
@@ -1445,7 +1445,7 @@ return view.extend({
 					}
 				}, _('确认停用并归还端口'))
 			])
-		]);
+		], 'cbi-modal');
 	},
 
 	buildBridgeMap: function(st) {
@@ -1543,9 +1543,8 @@ return view.extend({
 		ipoeDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.DummyValue, '_bridge_pure_note', _('纯二层桥接提示'));
-		o.rawhtml = true;
 		o.depends({ mode: 'ipoe_bridge', bridge_router_ipoe: '0' });
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			return E('div', { 'style': 'padding:8px 12px;border-radius:6px;background:rgba(37,99,235,0.08);font-size:13px;' },
 				_('当前为纯二层透传桥接，源 MAC 与 DHCP Option 60/125 均由下挂机顶盒直接发出；若希望由路由器拨号，请在上一页勾选「桥接同时启用路由器旁路 IPoE 拨号」或改选 IPoE 模式。'));
 		};

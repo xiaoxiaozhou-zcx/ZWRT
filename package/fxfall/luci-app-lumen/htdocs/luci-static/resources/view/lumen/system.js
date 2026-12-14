@@ -37,7 +37,7 @@ function renderOverviewSection(st, refreshFn) {
 		: E('div', {}, _('独占内存：0 KiB'));
 
 	var runServiceAction = function(act, modalTitle) {
-		ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, _('正在执行服务控制操作...')) ]);
+		ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, _('正在执行服务控制操作...')) ], 'cbi-modal');
 		return api.action(act, '').then(function() {
 			ui.hideModal();
 			return uci.unload('lumen');
@@ -192,8 +192,7 @@ return view.extend({
 		var codeBoxStyle = 'max-height:320px;overflow:auto;padding:10px 12px;border-radius:6px;border:1px solid var(--border-color-medium,#d1d5db);background:var(--background-color-low,#f3f4f6);color:var(--text-color-highest,#111827);font-family:monospace;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;';
 
 		o = sg.taboption('backup', form.DummyValue, '_backup_panel', _('归档导出与恢复'));
-		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			return E('div', { 'style': 'line-height:1.6;' }, [
 				E('div', { 'style': 'margin-bottom:10px;font-size:13px;color:var(--text-color-medium,#6b7280);' },
 					_('完整打包 /etc/config/lumen 与 /etc/lumen（含全部 SSL 证书与私钥）为标准 .tar.gz 归档；支持刷机或更换设备后一键恢复。')),
@@ -213,8 +212,7 @@ return view.extend({
 		};
 
 		o = sg.taboption('logs', form.DummyValue, '_log_box', _('运行日志'));
-		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			var pre = E('pre', { 'style': codeBoxStyle }, _('正在读取日志...'));
 			logPreEl = pre;
 
@@ -249,8 +247,7 @@ return view.extend({
 		};
 
 		o = sg.taboption('logs', form.DummyValue, '_diag_box', _('数据面与防火墙自检'));
-		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			var dpre = E('pre', { 'style': codeBoxStyle },
 				_('点击“执行自检”查看 lumend 套接字监听、fw4 放行规则及 table inet lumen 状态...'));
 			return E('div', {}, [

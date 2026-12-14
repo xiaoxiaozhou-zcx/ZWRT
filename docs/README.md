@@ -4,7 +4,7 @@
 
 > [!TIP]
 > **开发者与社区贡献者必读**：
-> - 🛠 **[`new-device-and-pr-guide.md`](new-device-and-pr-guide.md) — ZWRT `next` 分支（v3.0）新机型适配与 Pull Request 提交标准规范**（含原厂 10 项硬件真值采集清单、通配准入 `.dts` + `community/*.mk` 模板与通用功能扩展规范、`ZFP` 四分区微码红线、补丁 `100% 0-offset` 门禁与实机 `zwrt-ppu-selftest` 验收流程；**提交任何 PR 前必读**）。
+> - 🛠 **[`new-device-and-pr-guide.md`](new-device-and-pr-guide.md) — ZWRT（v4.0 / ZFP V4.0）新机型适配与 Pull Request 提交标准规范**（含原厂 10 项硬件真值采集清单、通配准入 `.dts` + `community/*.mk` 模板与通用功能扩展规范、`ZFP V4.0` 四分区指令槽「登记 · 注册 · 销毁」生命周期红线、补丁 `100% 0-offset` 归口折叠门禁与实机 `zwrt-ppu-selftest` 验收流程；**提交任何 PR 前必读**）。
 
 > [!WARNING]
 > **刷机前必读安全红线**

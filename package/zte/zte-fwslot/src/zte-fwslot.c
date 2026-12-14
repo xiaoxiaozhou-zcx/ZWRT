@@ -192,7 +192,7 @@ static void mtd_open_path(struct mtd *m, const char *path, bool writable)
 		die(path);
 	if (ioctl(m->fd, MEMGETINFO, &m->info) < 0)
 		die("MEMGETINFO");
-	if (!m->info.erasesize || m->info.erasesize > MAX_ERASE_SIZE) {
+	if (m->info.erasesize < VER_HDR_SIZE || m->info.erasesize > MAX_ERASE_SIZE) {
 		errno = EINVAL;
 		die("unsupported MTD erasesize");
 	}
@@ -379,7 +379,7 @@ static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 	int nr = fsz ? 3 : 2;
 	uint8_t *buf;
 
-	if (bs == 0 || bs > MAX_ERASE_SIZE || m->info.size < bs)
+	if (bs < VER_HDR_SIZE || bs > MAX_ERASE_SIZE || m->info.size < bs)
 		return "invalid MTD geometry";
 	if (crc32(hdr, H_CRC) != rd32(hdr, H_CRC) ||
 	    crc32(hdr, H_CRC2) != rd32(hdr, H_CRC2))

@@ -372,7 +372,17 @@ test_6_zfp_l2b_x2g5_mesh() {
 		return
 	fi
 	_ge_tag="zx279133-ge"
-	[ "$PORT_ARCH" = "zx201-companion" ] && _ge_tag="zx279133-ge+zfp-x2g5(5324/11164)+zfp-mesh(11180)"
+	if [ "$PORT_ARCH" = "zx201-companion" ]; then
+		_ge_tag="zx279133-ge+zfp-x2g5(5324/11164)+zfp-mesh(11180)"
+		if [ -d /sys/class/net/fttr0 ] || [ -r "$DBG/zx279133-fttr" ] || \
+		   find /proc/device-tree -name 'zte,companion-fttr' 2>/dev/null | grep -q .; then
+			if [ ! -d /sys/class/net/fttr0 ]; then
+				record_result "6.zfp-l2b-x2g5-mesh" "FAIL" "zte,companion-fttr DT active but fttr0 netdev missing"
+				return
+			fi
+			_ge_tag="${_ge_tag}+zfp-fttr(11127/11316,fttr0)"
+		fi
+	fi
 	if [ -r "$DBG/zx279133-l2br" ]; then
 		_l2=$(head -n 1 "$DBG/zx279133-l2br" 2>/dev/null)
 		record_result "6.zfp-l2b-x2g5-mesh" "PASS" "$_ge_tag zfp-l2b(5356)/epon(5628)/wifi(11100): ${_l2:-ok}"

@@ -140,11 +140,12 @@
             img.style.setProperty('object-fit', 'contain', 'important');
         });
 
-        Array.prototype.forEach.call(view.querySelectorAll('.cbi-section > div'), function (grid) {
+        Array.prototype.forEach.call(view.querySelectorAll('.cbi-section > div, .cbi-section > div > div'), function (grid) {
+            var gtc = (grid && grid.style && grid.style.gridTemplateColumns) || '';
             var isPortGrid = grid &&
                 grid.style &&
                 grid.style.display === 'grid' &&
-                grid.style.gridTemplateColumns.indexOf('minmax(70px, 1fr)') !== -1 &&
+                (gtc.indexOf('minmax(70px, 1fr)') !== -1 || gtc.indexOf('minmax(100px, 1fr)') !== -1) &&
                 grid.querySelector(portIconSelector);
 
             if (!isPortGrid) {
@@ -162,10 +163,12 @@
             var card = img.closest('.ifacebox');
             var slot = card ? card.closest('.port-status-slot') : null;
             var parent = card ? (slot ? slot.parentElement : card.parentElement) : null;
-            var iconType = (img.getAttribute('src') || '').indexOf('port_down.png') !== -1 ? 'down' : 'up';
+            var src = img.getAttribute('src') || '';
+            var isPseIcon = src.indexOf('port_pse_') !== -1;
+            var iconType = src.indexOf('port_down') !== -1 ? 'down' : 'up';
             var badge = img.closest('.ifacebadge');
 
-            if (badge) {
+            if (badge && !isPseIcon) {
                 img.setAttribute('src', mediaPath + '/images/port_' + iconType + '.png');
             }
 
@@ -173,12 +176,15 @@
                 return;
             }
 
-            img.setAttribute('src', mediaPath + '/images/port_' + iconType + '.png');
+            if (!isPseIcon) {
+                img.setAttribute('src', mediaPath + '/images/port_' + iconType + '.png');
+            }
             img.style.setProperty('display', 'block', 'important');
             img.style.setProperty('width', '24px', 'important');
             img.style.setProperty('height', '24px', 'important');
             img.style.setProperty('padding', '0', 'important');
             img.style.setProperty('margin', '0.05rem auto', 'important');
+            img.style.setProperty('object-fit', 'contain', 'important');
 
             if (img.nextElementSibling && img.nextElementSibling.tagName === 'BR') {
                 img.nextElementSibling.style.setProperty('display', 'none', 'important');
@@ -220,6 +226,7 @@
                 card.style.setProperty('min-width', '76px', 'important');
                 card.style.setProperty('max-width', '108px', 'important');
                 card.style.setProperty('width', 'fit-content', 'important');
+                card.style.setProperty('overflow', 'visible', 'important');
                 card.style.setProperty('text-align', 'center', 'important');
 
                 if (body) {

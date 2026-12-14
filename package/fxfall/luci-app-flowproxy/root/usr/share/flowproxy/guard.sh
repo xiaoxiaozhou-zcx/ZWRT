@@ -1,5 +1,7 @@
 #!/bin/sh
-# FlowProxy unified watchdog & fallback daemon (ARP/Ping + optional SOCKS5 + HTTPS node probe)
+# FlowProxy v2.0 Dual-Stack Watchdog & Self-Healing Daemon
+# Monitors IPv4 + IPv6 sidecar reachability, SOCKS5 health, DNS bridge readiness,
+# and HTTPS remote node probes with zero-trap fallback/recovery.
 
 set -f
 umask 077
@@ -61,14 +63,19 @@ fp_probe_device() {
 		_run_probe_cmd /usr/sbin/flowproxy-health "$FP_SERVER" "$FP_SOCKS_PORT" "$FP_TIMEOUT" || return 1
 	fi
 
-	# A paused/degraded service intentionally stops the DNS bridge.
-	if [ ! -f "$FP_PAUSE_FILE" ] && [ ! -f "$DEGRADED_FILE" ] &&
-	   [ "$(uci -q get flowproxy.global.domain_direct_enabled)" = "1" ] &&
-	   [ -n "$(uci -q get flowproxy.global.direct_domain_suffix)$(uci -q get flowproxy.global.direct_domain_keyword)" ]; then
-		local pid
-		pid=$(cat /tmp/flowproxy/dns.ready 2>/dev/null)
-		case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-		kill -0 "$pid" 2>/dev/null || return 1
+	if [ "$FP_IPV6_MODE" = "divert" ] && [ -n "$FP_SERVER6" ]; then
+		check_proxy_alive_v6 "$FP_SERVER6" "$FP_IFACE" || return 1
+	fi
+
+	# Verify local DNS bridge PID when active (not paused/degraded)
+	if [ ! -f "$FP_PAUSE_FILE" ] && [ ! -f "$DEGRADED_FILE" ]; then
+		fp_policy_load >/dev/null 2>&1 || true
+		if [ "${FP_DNS_BRIDGE_ACTIVE:-0}" = "1" ]; then
+			local pid
+			pid=$(cat /tmp/flowproxy/dns.ready 2>/dev/null)
+			case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+			kill -0 "$pid" 2>/dev/null || return 1
+		fi
 	fi
 	return 0
 }
@@ -166,17 +173,18 @@ while is_guard_context_valid; do
 	FP_NODE_FALLBACK=$(uci -q get flowproxy.global.node_fallback_enabled); FP_NODE_FALLBACK="${FP_NODE_FALLBACK:-0}"
 	[ "${FP_DEVICE_FALLBACK}${FP_NODE_FALLBACK}" != "00" ] || break
 	FP_PROBE_MODE=$(uci -q get flowproxy.global.device_probe_mode); FP_PROBE_MODE="${FP_PROBE_MODE:-arp}"
+	FP_IPV6_MODE=$(uci -q get flowproxy.global.ipv6_mode); FP_IPV6_MODE="${FP_IPV6_MODE:-bypass}"
 	FP_SERVER=$(uci -q get flowproxy.global.proxy_server_ip_addr)
+	FP_SERVER6=$(fp_strip_v6_zone "$(uci -q get flowproxy.global.proxy_server_ipv6_addr)")
 	FP_IFACE=$(resolve_proxy_iface "" "$FP_SERVER")
 	FP_SOCKS_PORT=$(number health_socks_port 7890 1 65535)
 	FP_TIMEOUT=$(number health_timeout 5 1 30)
-	FP_INTERVAL=$(number health_interval 5 3 300)
+	FP_INTERVAL=$(number health_interval 5 2 300)
 	FP_FAILURES=$(number health_failures 3 1 20)
 	FP_SUCCESSES=$(number health_successes 2 1 20)
 
 	probe_start=$(date +%s)
 
-	# Skip probing while service reload or configuration import holds its lock.
 	if flock -n "$LOCK_FILE" -c true 2>/dev/null &&
 	   flock -n /var/lock/flowproxy-import.lock -c true 2>/dev/null; then
 		fp_guard_step

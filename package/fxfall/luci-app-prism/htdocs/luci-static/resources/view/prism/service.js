@@ -147,6 +147,7 @@ return view.extend({
 					E('td', { 'class': 'td left' }, E('strong', {}, _('快捷控制'))),
 					E('td', { 'class': 'td left' }, E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;' }, [
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-apply',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -154,6 +155,7 @@ return view.extend({
 							}
 						}, st.running ? _('重启服务') : _('启动服务')),
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-reload',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -161,6 +163,7 @@ return view.extend({
 							}
 						}, _('重载防火墙')),
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-reset',
 							'click': function(ev) {
 								ev.preventDefault();

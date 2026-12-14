@@ -1,22 +1,22 @@
-# ZWRT `next` 分支（v3.0）新机型适配与 Pull Request 提交标准规范
+# ZWRT（v4.0 / `ZFP V4.0` `master` 主线）新机型适配与 Pull Request 提交标准规范
 
-本文档定义向 ZWRT `next` 分支（**ZWRT Next v3.0**，Linux `7.3.x` + 四分区 `ZFP` 硬件加速架构 + 7 包域解耦用户态）提交 **新机型适配、驱动修复、用户态工具与 LuCI 插件 Pull Request（PR）** 的统一工程标准与验收门禁。
+本文档定义向 ZWRT `master` 主线（**ZWRT v4.0**，Linux `7.3.x` + 四分区 `ZFP V4.0` 三层全栈硬件加速与双 SoC 微码平权架构 + 7 包域解耦用户态）提交 **新机型适配、驱动修复、用户态工具与 LuCI 插件 Pull Request（PR）** 的统一工程标准与验收门禁。
 
 > [!IMPORTANT]
-> **提交 PR 前请先阅读本文档全文**。凡违反下述分区保护、文件隔离、补丁 `0-offset` 或微码槽位红线的 PR 将无法直接合入。
+> **提交 PR 前请先阅读本文档全文**。凡违反下述分区保护、文件隔离、补丁 `0-offset` 归口折叠或 PPU 指令槽 **「登记 → 注册 → 销毁」** 生命周期红线的 PR 将无法直接合入。
 
 ---
 
 ## 一、PR 准入分级与目标分支规则
 
-1. **目标分支**：所有面向新一代 `ZFP` 架构的功能、修复与新机型 PR 请统一提交至 **`next`** 分支（请勿直接将 `v3.0` 代码混提至旧 `master` 分支）。
+1. **目标分支**：所有面向 `ZWRT v4.0`（四分区 `ZFP V4.0` 架构 + 7 包解耦用户态）的功能、修复与新机型 PR 请统一提交至 **`master`** 主线分支。
 2. **三级审核通道（Green / Yellow / Red）**：
 
 | 通道等级 | 涉及目录范围 | 核心准入要求 |
 | :--- | :--- | :--- |
 | **Green 通道**<br>*（社区新机型独立准入，优先快速合入）* | 新增单板 `.dts`、`image/boards/community/<vendor>_<model>.mk`（可选附 `docs/ttl-flash-<model>.md`、`README.md`） | 构建系统自动通配加载，纯板级适配直接增加 `.dts` + `community/*.mk` 即可；**若同时需补充新外设驱动或通用功能（如新 BOSA 校准、新 PHY / SerDes 参数、通用特性等），允许按通用抽象原则同步新增或扩展公共模块**（建议将通用功能提交与单板提交分拆为独立 commit，严禁写死单板 `board_name` 硬编码）；提供原厂分区与硬件实测采集证据。 |
-| **Yellow 通道**<br>*（用户态包与 LuCI 插件）* | `package/zte/*`、`package/fxfall/*`、`feeds/luci/*` | 遵守 `v3.0` 7 包独立职责边界（严禁重新耦合回单体 `zte-core`）；C11 代码开启 `-Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections` 零警告编译。 |
-| **Red 通道**<br>*（内核补丁、公共 `.dtsi`、`ZFP` 微码、`base-files`）* | `target/linux/zte/patches-7.3/*`、`*.dtsi`、`config-7.3`、`target/linux/zte/base-files/*`、`include/*` | 建议先提交 Issue 说明根因；全部内核补丁必须满足干净树 `patch -p1 -F0` **`100% 0-offset / 0-fuzz`**；涉及 PPU 微码必须通过四分区 `ZFP` 约束与全机型回归自检。 |
+| **Yellow 通道**<br>*（用户态包与 LuCI 插件）* | `package/zte/*`、`package/fxfall/*`、`feeds/luci/*` | 严格遵守 **7 包 × 9 独立原生 ELF** 职责边界（严禁跨包拷贝源码或重新耦合回单体 `zte-core`，热路径/常驻守护零 `libm`）；C11 代码开启 `-Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections` 零警告编译。 |
+| **Red 通道**<br>*（内核补丁、公共 `.dtsi`、`ZFP` 微码、`base-files`）* | `target/linux/zte/patches-7.3/*`、`*.dtsi`、`config-7.3`、`target/linux/zte/base-files/*`、`include/*` | 建议先提交 Issue 说明根因；全部内核补丁必须满足干净树 `patch -p1 -F0` **`100% 0-offset / 0-fuzz`**，既有驱动 Bug 修复必须**归口折叠回所属宿主补丁**（严禁堆叠 `7xx-fix-*` 杂糅补丁）；每次开发触碰 PPU 微码必须严格执行 **`ZFP` 指令槽「登记 → 注册 → 销毁」全生命周期闭环** 并通过全机型回归自检。 |
 
 ---
 
@@ -43,25 +43,25 @@
 7. **PON 光口总线、Pad 驱动与 BOSA 校准源**：
    - 确认光模块 DDM `0x50/0x51` 所在的软件/硬件 I2C 引脚（`&pon_i2c` `scl-gpios` / `sda-gpios`）、原厂 `S45BSP_power_and_driver_cap` 对应 `vid` 的 `&pinctrl { zte,pad-cfg = <...>; }`、激光器供电/关断引脚 `&pon_port { txp-gpios = <...>; }` 极性，以及 BOSA 型号（`GN28L95/96/97`、`UX3360/61` 或 EEPROM 自加载）和校准文件所在分区。
 8. **Wi-Fi 无线芯片与校准数据**：
-   - **无 Wi-Fi 机型**：不启用 `&pcie0/1` 与 `&woe`（`next` v3.0 自动识别为 `0-WOE`，黄金槽与扩展槽 WOE 区 100% 保持 `IDLE`）；
+   - **无 Wi-Fi 机型**：不启用 `&pcie0/1` 与 `&woe`（`ZFP V4.0` 自动识别为 `0-WOE`，执行槽位销毁擦除，黄金槽与扩展槽 WOE 区 100% 保持 `IDLE`）；
    - **MT7916 Wi-Fi 6 机型**：预留 `32 MiB` `woe_ddr_reserved: buffer@93000000` 并启用 `&pcie0/1`、`&msi0/1`、`&woe`（16B 描述符，**切勿**设置 `zte,woe-ext-desc-32b`），镜像包选装原生 `kmod-mt7915e` + `kmod-mt7916-firmware` + `wpad-openssl` + `zte-wlan-caldata`；
-   - **QCN9224 Wi-Fi 7 机型**：在 `&woe` / `&nppt` 按规范声明 `zte,woe-ext-desc-32b`（激活 `zfp-woe-qca` 32B 描述符互斥覆盖区）与 `kmod-ath12k`。
-9. **USB 控制器状态（关联 `zfp-usb` 槽位门控）**：
-   - `next` v3.0 会根据设备树中是否存在 `status = "okay"` 的 xHCI 节点动态决定是否装载 `zfp-usb` 微码。**无物理 USB 接口的机型必须在 `.dts` 中显式将 `&usb2` 与 `&usb3` 设为 `status = "disabled"`**，避免白占指令槽。
+   - **QCN9224 Wi-Fi 7 机型**：在 `&woe` / `&nppt` 按规范声明 `zte,woe-ext-desc-32b`（激活 `zfp-woe-qca` 32B 描述符互斥覆盖区与 TX 池故障 SER 在线自愈状态机）与 `kmod-ath12k`。
+9. **USB 控制器状态（关联 `zfp-usb` 槽位门控与销毁释放）**：
+   - `ZFP V4.0` 会根据设备树中是否存在 `status = "okay"` 的 xHCI 节点动态决定是否装载 `zfp-usb` 微码。**无物理 USB 接口的机型必须在 `.dts` 中显式将 `&usb2` 与 `&usb3` 设为 `status = "disabled"`**，触发 `zfp-usb` 槽位 `100% IDLE` 释放，避免白占指令槽。
 10. **前面板 LED 与按键 GPIO**：
     - 区分 GPIO 直驱（`compatible = "gpio-leds"`）与串行移位寄存器（`compatible = "zte,zx279133-led-sr"`）；尚未在实机逐一点亮核实的候选引脚必须在注释中明确标注 `Candidate`，严禁伪造“已实机验证”注释。
 
 ---
 
-## 三、`next` 分支新机型通配准入与通用功能扩展写法
+## 三、`v4.0` 新机型通配准入与通用功能扩展写法
 
 构建系统对 `target/linux/zte/files/arch/arm64/boot/dts/zte/*.dts` 与 `target/linux/zte/image/boards/community/*.mk` 采用自动通配加载：常规纯板级适配直接增加这两个独立文件即可生效，无需触碰 `image/Config.in` 或共享 `.mk`。若新机型同时涉及新型外设或通用功能提交（例如新增 BOSA 光芯片校准、新型 2.5G PHY / PON SerDes 参数、通用驱动或用户态功能增强），**允许按通用硬件抽象与设备树属性驱动原则同步新增或扩展公共模块**（建议将“通用功能/驱动提交”与“新机型板级提交”分拆为独立 commit）。
 
-### 3.1 `next` v3.0 去型号化标准节点速查（严禁使用旧名）
+### 3.1 `v4.0` 去型号化标准节点速查（严禁使用旧名）
 
-`next` 分支已彻底清除早期围绕单一机型命名的 `sg351` 共用前缀，编写新 `.dts` 与脚本时请严格使用右侧新规范名：
+自 `v3.0` 起主线已彻底清除早期围绕单一机型命名的 `sg351` 共用前缀，编写新 `.dts` 与脚本时请严格使用右侧新规范名：
 
-| 废弃旧写法（严禁在新 PR 中出现） | `next` v3.0 标准写法 | 说明 |
+| 废弃旧写法（严禁在新 PR 中出现） | `v4.0` 标准写法 | 说明 |
 | :--- | :--- | :--- |
 | `&sg351_ge` / `"zte,zx279133-sg351-ge-ports"` | **`&direct_ge_ports`** | 公共 `.dtsi` 已统一提供，驱动为 `zx279133-ge.ko` |
 | `"zte,zx279133-sg351-pon"` | **`&pon_port`**（`"zte,zx279133-pon"` / `"zte,zx279132-pon"`） | 继承自 `zx27913{3,2}-xgpon-onu.dtsi` |
@@ -141,7 +141,7 @@
 	sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 };
 
-/* 无物理 USB 口时必须显式禁用，释放 zfp-usb 指令槽 */
+/* 无物理 USB 口时必须显式禁用，释放 zfp-usb 指令槽回 IDLE */
 &usb2 { status = "disabled"; };
 &usb3 { status = "disabled"; };
 
@@ -232,24 +232,30 @@ TARGET_DEVICES += vendor_modelname
 
 ---
 
-## 四、用户态软件包、内核补丁与 `ZFP` 微码 PR 规范
+## 四、用户态软件包、内核补丁归口与 `ZFP V4.0` 指令槽全生命周期规范
 
-1. **用户态 7 包解耦架构边界**：
-   - `next` v3.0 已将用户态拆分为 `zte-core`（`libztecore.a` SDK + `execv` 兼容壳 + `zwrt-ppu-selftest`）、`zte-client-limits`、`zte-wan-ports`、`npu-qos`、`sqm-npu-policy`（`sqm-npu-autorate` 守护与 5 编译单元 `sqm-npu-ctl` 分离）、`zte-pon-tools`（`zte-pond`、`zte-ponctl`、`zte-pon-calibrate` 三进程分离）、`zte-fwslot`。
-   - 修改对应功能时请直接在所属独立包内开发，**严禁跨包 `$(CP)` 拷贝源码或把业务代码重新塞回 `zte-core`**；热路径短命令与常驻守护（`zte-wan-ports`、`zte-client-limits`、`npu-qos`、`sqm-npu-autorate`、`zte-fwslot`）严禁引入不必要的大型外部动态库依赖。
+1. **用户态 7 包 × 9 独立原生 ELF 解耦架构边界**：
+   - 主线已将用户态拆分为 `zte-core`（`libztecore.a` SDK + 无 `libm` 纯 `execv` 兼容壳 + `zwrt-ppu-selftest`）、`zte-client-limits`、`zte-wan-ports`、`npu-qos`、`sqm-npu-policy`（`sqm-npu-autorate` 守护与 5 编译单元 `sqm-npu-ctl` 分离）、`zte-pon-tools`（`zte-pond`、`zte-ponctl`、`zte-pon-calibrate` 三进程分离）、`zte-fwslot`。
+   - 修改对应功能时请直接在所属独立包内开发，**严禁跨包 `$(CP)` 拷贝源码或把业务代码重新塞回 `zte-core`**；热路径短命令与常驻守护（`zte-wan-ports`、`zte-client-limits`、`npu-qos`、`sqm-npu-autorate`、`zte-fwslot`）严禁引入 `libm` 等不必要的大型外部动态库依赖；硬件专属包严禁设 `DEFAULT:=y`。
 2. **多厂商 2.5G PHY 与 PON SerDes HAL 扩展规范**：
-   - 新增伴随桥或直连 2.5G PHY 适配应优先复用标准 Linux `phylib/phylink`（在 `mutex_lock(&phydev->lock)` 保护下访问），或在 `zx279201.c` 的 OUI 分发表中按芯片 ID 隔离扩展，严禁在公共路径无条件裸写单一厂商私有 MMD 寄存器；
+   - 新增伴随桥或直连 2.5G PHY 适配应优先复用标准 Linux `phylib/phylink`（在 `mutex_lock(&phydev->lock)` 保护下访问），或在 `zx279201.c` 的 OUI 分发表中按芯片 ID 隔离扩展；`zx279133-ge.c` 内置模拟影子寄存器须受 `zx279133_is_internal_ge_phy()` OUI 守卫保护，严禁在公共路径无条件裸写单一厂商私有 MMD 寄存器；
    - 新增 PON SerDes 参数表请统一登记在声明式物理层文件 `zx279133-pon-serdes.c` 中，保持与 `zx279133-pon.c` 协议状态机解耦。
-3. **内核补丁 `100% 0-offset / 0-fuzz` 铁律**：
+3. **内核补丁 `100% 0-offset / 0-fuzz` 与“归口折叠（Owner-Patch Folding）”铁律**：
    - `target/linux/zte/patches-7.3/` 下的所有补丁在执行 `make target/linux/{clean,prepare} QUILT=` 时必须 **零 offset、零 fuzz、零 warning**（`patch -p1 -F0` 一次全过）；严禁手改补丁行却不修正 `@@ -a,b +c,d @@` 计数头。
-4. **`ZFP` 四分区 PPU 微码开发硬性约束**：
-   - 所有自定义加速模块统一采用 `ZFP_*` / `zfp-*` 语义化命名（严禁再新增 `D-23`、`D-24` 等数字代号）；
-   - **Zone G（`PC 5272..8191`）黄金槽准入铁律**：**唯有被 13-bit `CBR`/`BREG`（主操作码 `0x0290`、`0x0298`、`0x0690`、`0x0698`）直接作为跳转目标的基本块才允许放入 Zone G**；凡可通过 16-bit `0x0108 BR/JMP`、`0x0110 CALL` 或 14-bit `SPA PORT_FLOW/PKT_TYPE` 到达的代码一律放入 **Zone E1（`8192..10799`）** 或 **Zone E2（`10800..12207`）**；
-   - **流水线与寄存器安全**：每条 `LD_PKT` 读取报文头指令与其消费指令之间必须保证至少 **1 个硬件周期隔离（`NOP` 或无关指令）**；在原厂 `0x0110 CALL` 子程序上下文内（如 `PC 1893`、`PC 2216` 钩子链）严禁在未保存 `SPR[1]` 的情况下嵌套使用 `CALL`；所有新增区间边界必须补齐编译期 `static_assert`（4-word 对齐、零重叠、`< 8192` / `< 12208` 边界），且未启用状态下必须保持 100% `IDLE`（`0x0018000000000040ULL`）。
+   - **归口折叠铁律**：针对既有 ZTE 驱动或子系统的 Bug 修复与微调，**必须直接折叠合并回该源码所属的宿主补丁**（如 `317`/`340`/`380`/`406`/`420`/`425`/`735`/`736`/`737`）并同步刷新下游补丁保持 `0-offset`，**严禁在补丁栈顶无序堆叠 `739-fix-*`、`740-fix-*` 等杂糅修补补丁**（仅全新独立外设驱动或正交特性子系统可按号段新增补丁）。
+4. **`ZFP` 四分区 PPU 指令槽「登记 → 注册 → 销毁」全生命周期强制闭环（每次触碰微码必逐条执行）**：
+   1. **第一步 · 登记（台账申请与四分区准入）**：凡新增、扩容、搬迁或释放任何 `PC 5272..12207` 微码，动代码前必须先填报 `ZFP` 四分区指令槽申请表，统一使用 `ZFP_*` / `zfp-*` 语义化命名（严禁使用未登记硬编码 `PC` 或新增 `D-23+` 旧代号），并同步更新仓库 [`README.md`](../README.md) `ZFP` 分区表与微码台账：
+      - **Zone G（`ZFP_GOLDEN_RESERVE_PC = 5748..8191`，空闲 `2,444+` 槽）最高级别冻结保护**：**唯有被 13-bit `CBR`/`BREG`（`0x0290`/`0x0298`/`0x0690`/`0x0698`）直接作为跳转目标且单模块 `<= 16` 槽（4 个基本块）的极小分发桩才可申请 Zone G**；凡可通过 16-bit `0x0108 BR/JMP`、`0x0110 CALL` 或 14-bit `SPA PORT_FLOW/PKT_TYPE` 到达的指令主体，**必须 100% 放入 `>= 8192` 扩展池**（**Zone E1 `9064..10799`** 通用协议转发 / **Zone E2A `11316..11799`** Wi-Fi·SQM·伴侣口 / **Zone E2B `11868..12207`** 代理·TUN·隧道）。
+   2. **第二步 · 注册（编译期断言与原子安全挂载）**：
+      - 必须在 `zx279133.h` / `zx279133-np.c` 显式定义 `ZFP_<MOD>_PC` / `ZFP_<MOD>_WORDS` 宏（满足 `PC % 4 == 0` 基本块对齐）并补齐防重叠与越界 `static_assert`；
+      - 写 `SPR`（如 `LD_PKT`/`LD_META`/`MOVI`/`copy`）与读同一 `SPR` 之间必须保证 **至少 1 拍硬件隔离（`NOP` 或无关指令）**；在原厂 `0x0110 CALL` 子程序上下文内（如 `PC 1893`、`PC 2216` 钩子链）严禁未保存 `SPR[1]` 嵌套 `CALL`；严禁泄漏 `0x533` 异常计数器或 `bank2`（`0x30..0x33`）暂存器；
+      - 运行期挂载必须在 `spin_lock_bh(&eth->np_ind_lock)` 与引用计数 `PPU_CORE_AGCLK` 时钟门控保护下，严格遵守 **“先写入高地址跳板体并逐条 `BIT(12)` 读回校验 → 再校验原厂锚点指令（失配返 `-ESTALE`）→ 最后原子改写低地址入口 Hook”** 时序。
+   3. **第三步 · 销毁（逆序原子摘钩与 `100% IDLE` 归零回收）**：
+      - 当单板硬件/设备树未启用（`0-WOE` 无无线、`&usb2/&usb3 disabled`、非 PON、非 `ZX279201` 伴侣桥）或运行期特性关闭/模块卸载/互斥热切换（`zfp-l2b`、`zfp-sqm`、`zfp-tun`、`zfp-woe-mtk ⊕ zfp-woe-qca`）时，必须实现完整逆序销毁路径：**① 先将低地址入口 Hook 原子还原为原厂原始指令 → ② `usleep_range(10, 20)` 排空微引擎在途线程 → ③ 将所属全部指令槽 100% 擦除刷回确定性 `IDLE`（`0x0018000000000040ULL`）并同步清理台账**，严禁残留孤儿微码或幽灵跳板。
 
 ---
 
-## 五、PR 一票否决红线（9 条硬性禁忌）
+## 五、PR 一票否决红线（10 条硬性禁忌）
 
 出现以下任一情况的 PR 将被直接退回修改：
 
@@ -257,11 +263,12 @@ TARGET_DEVICES += vendor_modelname
 2. **未在真机验证闪存持久化与救砖回退路径，就在首版新机型 PR 中开放 `squashfs-sysupgrade.bin` 产出**（未验证前必须设 `IMAGES :=` 仅生成 `initramfs.itb`）。
 3. **将 `.dts` / `.dtsi` 写入 `patches-7.3/*.patch`**，或为单个社区机型在 `02_network`、`01_leds`、`image/Config.in` 中硬编码单板分支（通用功能扩展请通过设备树属性或通用模块实现）。
 4. **重新引入已废弃的 `sg351-ge` / `zte,zx279133-sg351-*` 共用命名**，或在 C 驱动中写 `of_machine_is_compatible("vendor,specific-board")` 硬编码特判。
-5. **向 `target/linux/zte` 的 `FEATURES` 添加 `ubifs`**（会导致多机型 NAND `min I/O unit` 构建崩溃；动态 UBI 统一通过 `sysupgrade-tar` 处理）。
-6. **内核补丁存在 `offset` 或 `fuzz`**（`patch -p1 -F0` 失败），或编译产生新的 `-Wall` / `-Werror` 警告。
-7. **把无需 13-bit `CBR` 直跳的微码塞进 `< 8192` 黄金槽**，或未禁用无 USB 单板的 `&usb2/&usb3` 导致微码槽位浪费。
-8. **在仓库中提交 `.config`、`*.defconfig`、临时日志、编译产物、密钥文件，或提交未脱敏的个人光猫 SN / LOID / 宽带密码 / MAC / 原厂固件二进制镜像**。
-9. **引入任何闭源二进制 `.ko`（如旧 `mt_wifi`）、代码混淆、加密诊断包或反逆向宏**（ZWRT 坚持 100% 纯净开源可审计路线）。
+5. **向 `target/linux/zte` 的 `FEATURES` 添加 `ubifs`**（会导致多机型 NAND `min I/O unit` 构建崩溃；动态 UBI 统一通过 `sysupgrade-tar` 处理），或为硬件专属包设置 `DEFAULT:=y`。
+6. **内核补丁存在 `offset` 或 `fuzz`**（`patch -p1 -F0` 失败）、**不归口折叠而在栈顶无序堆叠 `7xx-fix` 杂糅补丁**，或编译产生新的 `-Wall` / `-Werror` 警告。
+7. **违反用户态 7 包解耦边界**（跨包拷贝源码、往 `zte-core` 塞回业务代码或向热路径守护引入 `libm`）。
+8. **违反 `ZFP` 指令槽「登记 → 注册 → 销毁」全生命周期铁律**：未登记台账擅自硬编码占用指令槽、把无需 13-bit `CBR` 直跳的微码塞进 `< 8192` 黄金槽（或单模块 `Zone G > 16` 槽）、缺失 `static_assert` 或销毁/未启用时未 100% 刷回 `IDLE`（包括未禁用无 USB 单板的 `&usb2/&usb3`）。
+9. **在仓库中提交 `.config`、`*.defconfig`、临时日志、编译产物、密钥文件，或提交未脱敏的个人光猫 SN / LOID / 宽带密码 / MAC / 原厂固件二进制镜像**。
+10. **引入任何闭源二进制 `.ko`（如旧 `mt_wifi`）、代码混淆、加密诊断包或反逆向宏**（ZWRT 坚持 100% 纯净开源可审计路线）。
 
 ---
 
@@ -288,7 +295,7 @@ grep -E "offset|fuzz|FAILED" /tmp/prepare.log && echo "FAIL: patch offset/fuzz!"
 # 3. 验证 Linux 7.3.x 内核、新机型 DTB 与关联模块编译零错误
 make target/linux/compile -j$(nproc) V=s
 
-# 4. 若修改了用户态包，验证对应包干净重编通过
+# 4. 若修改了用户态包，验证对应独立包干净重编通过
 make package/zte/zte-core/{clean,compile} package/zte/zte-pon-tools/{clean,compile} -j$(nproc) V=s
 
 # 5. 提交前务必清理本地 .config，确保 git status 干净且不包含未跟踪杂项
@@ -300,20 +307,20 @@ git status
 将编译产出的 `*-initramfs.itb`（通过 U-Boot TFTP 内存引导）或 `*-squashfs-sysupgrade.bin` 在真机启动后，SSH 登录执行内置的一站式硬件加速自检工具：
 
 ```bash
-# 完整执行 9 大 ZFP 加速域自检（含流表/BMU 零泄漏探测与 zfp-sqm 无损热切换自检）
+# 完整执行 9 大 ZFP 加速域自检（含流表/BMU 零泄漏探测、槽位销毁 IDLE 校验与 zfp-sqm 无损热切换自检）
 zwrt-ppu-selftest --all
 
 # 导出结构化单行 JSON 汇总（贴入 PR 描述；与 --all 组合获取全量探测结果）
 zwrt-ppu-selftest --all --json
 ```
 
-确认输出中 **`FAIL=0`**（本机不存在的硬件如非 PON 机型的 `zfp-omci`、无 Wi-Fi 机型的 `0-WOE` 会自动校验 0 槽占用或标记 `SKIP`）。
+确认输出中 **`FAIL=0`**（本机不存在的硬件如非 PON 机型的 `zfp-omci`、无 Wi-Fi 机型的 `0-WOE`、无 USB 机型的 `zfp-usb` 会自动校验 `100% IDLE` 零槽占用或标记 `SKIP`）。
 
 ### 6.3 标准 Commit 与 PR 描述模板
 
 Commit 标题建议采用清晰模块前缀，例如：
 - 新机型适配：`zte: add support for <Vendor> <Model>`
-- 内核驱动修复：`zte: zx279133: <concise root-cause summary>`
+- 内核驱动修复（归口折叠至宿主补丁）：`zte: zx279133: <concise root-cause summary>`
 - PON 工具优化：`zte-pon-tools: <concise summary>`
 
 发起 Pull Request 时，请在正文中附上以下核对信息：
@@ -321,18 +328,19 @@ Commit 标题建议采用清晰模块前缀，例如：
 ```markdown
 ## 变更概述
 - 变更类型：[ ] 新机型适配 (Green) / [ ] 用户态与 LuCI (Yellow) / [ ] 内核与 ZFP 微码 (Red)
-- 目标机型 / 涉及模块：
+- 目标机型 / 涉及模块（如改内核补丁请注明归口折叠的宿主补丁编号）：
 
 ## 原厂硬件真值采集（新机型 PR 必填，请注意脱敏 SN/MAC/LOID）
 - SoC / RAM / Flash 型号与容量：
 - 原厂 `cat /proc/mtd` 完整分区表：
 - 2.5G / 1G 网口拓扑与 MDIO PHY ID（直连 `nppt` 或 `ZX279201` `UNI57`）：
 - 光模块 BOSA 型号、I2C 引脚与 `txp-gpios` 极性：
-- Wi-Fi / USB 硬件状态：
+- Wi-Fi / USB 硬件状态（无 USB 是否已禁 `&usb2/&usb3` 释放 `zfp-usb` 指令槽）：
 
 ## 本地与实机验收核对清单
-- [ ] 已完整阅读 `docs/new-device-and-pr-guide.md`，无任何硬编码与分区红线违例
-- [ ] `make target/linux/{clean,prepare} QUILT=` 补丁栈 100% `0-offset / 0-fuzz`
+- [ ] 已完整阅读 `docs/new-device-and-pr-guide.md`，无任何硬编码、旧 `sg351-ge` 命名与分区红线违例
+- [ ] `make target/linux/{clean,prepare} QUILT=` 补丁栈 100% `0-offset / 0-fuzz`，既有驱动修复已归口折叠回宿主补丁
+- [ ] （如涉及微码）已完整落实 `ZFP` 指令槽「登记（台账与申请表）→ 注册（`static_assert` 与原子先体后钩）→ 销毁（逆序摘钩排空与 `100% IDLE` 擦除）」闭环，零无故侵占 `< 8192` 黄金槽
 - [ ] 目标机型内核、DTB 与固件镜像编译通过（未验证写闪存前已设 `IMAGES :=` 仅生成 `initramfs.itb`）
 - [ ] 已脱敏所有个人隐私数据（SN / LOID / MAC / 密码），未提交 `.config` 或二进制杂项
 

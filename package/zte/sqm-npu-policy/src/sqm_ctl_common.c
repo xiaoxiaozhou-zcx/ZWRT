@@ -91,6 +91,8 @@ int local_tz_offset_minutes(struct tm *lt_out)
 	time_t now = time(NULL);
 	struct tm lt, gt;
 
+	if (lt_out)
+		memset(lt_out, 0, sizeof(*lt_out));
 	if (!localtime_r(&now, &lt) || !gmtime_r(&now, &gt))
 		return 480; /* Default UTC+8 if clock unavailable */
 	if (lt_out)

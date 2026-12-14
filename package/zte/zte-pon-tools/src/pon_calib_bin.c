@@ -1551,6 +1551,17 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 int zte_ponctl_calibrate_bin_run(const char *blob_path, int bus, bool force,
 				 struct zte_pon_bin_calib_res *res_out)
 {
-	return cmd_calibrate_bin_ex(blob_path, bus, force, res_out);
+	char lock_dir[384] = "";
+	bool lock_owned = false;
+	int rc;
+
+	if (!zte_pon_calib_lock_acquire(lock_dir, sizeof(lock_dir), &lock_owned)) {
+		fprintf(stderr, "zte-ponctl: calibration lock %s is busy\n",
+			lock_dir[0] ? lock_dir : ZTE_PON_CALIB_LOCK);
+		return 1;
+	}
+	rc = cmd_calibrate_bin_ex(blob_path, bus, force, res_out);
+	zte_pon_calib_lock_release(lock_dir, lock_owned);
+	return rc;
 }
 
