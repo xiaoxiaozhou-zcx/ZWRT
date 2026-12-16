@@ -466,8 +466,10 @@ void zc_oaf_catalog_save_tmpfs(const struct zc_oaf_catalog *cat)
 int zc_oaf_catalog_load_tmpfs(struct zc_oaf_catalog *cat)
 {
 	char rel[384], line[256];
+	uint8_t seen[8192];
 
 	memset(cat, 0, sizeof(*cat));
+	memset(seen, 0, sizeof(seen));
 
 	FILE *fp = fopen(zc_rel_path(ZTE_SQM_APPS_MAP_PATH, rel, sizeof(rel)), "r");
 	if (!fp)
@@ -493,9 +495,28 @@ int zc_oaf_catalog_load_tmpfs(struct zc_oaf_catalog *cat)
 		aid = (unsigned int)strtoul(line, NULL, 10);
 		cid = (unsigned int)strtoul(t1, NULL, 10);
 		cust = (unsigned int)strtoul(t2, NULL, 10);
-		if (aid >= 1U && aid <= 65535U && cid <= 12U && nl > 0)
-			(void)catalog_upsert(cat, (uint16_t)aid, (uint8_t)cid,
-					     cust != 0U, t3);
+		if (aid >= 1U && aid <= 65535U && cid <= 12U && nl > 0) {
+			uint8_t mask = (uint8_t)(1U << (aid & 7U));
+			if (!(seen[aid >> 3] & mask)) {
+				if (cat->count >= cat->cap) {
+					size_t ncap = cat->cap ? (cat->cap * 2U) : 256U;
+					struct zc_oaf_app_meta *ni = realloc(cat->items, ncap * sizeof(*ni));
+					if (!ni)
+						continue;
+					cat->items = ni;
+					cat->cap = ncap;
+				}
+				seen[aid >> 3] |= mask;
+				struct zc_oaf_app_meta *it = &cat->items[cat->count++];
+				it->app_id = (uint16_t)aid;
+				it->cat_id = (uint8_t)cid;
+				it->is_custom = (cust != 0U) ? 1U : 0U;
+				utf8_safe_copy(it->name, sizeof(it->name), t3);
+			} else {
+				(void)catalog_upsert(cat, (uint16_t)aid, (uint8_t)cid,
+						     cust != 0U, t3);
+			}
+		}
 	}
 	fclose(fp);
 	return 0;
@@ -1297,12 +1318,86 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 	return rc;
 }
 
+#define OAF_INSPECT_CACHE_PATH	"/tmp/run/sqm-npu-oafdb.meta"
+#define OAF_INSPECT_CACHE_MAGIC	0x4F414643U
+#define OAF_INSPECT_CACHE_VER	1U
+
+struct oaf_inspect_cache_rec {
+	uint32_t magic;
+	uint32_t ver;
+	uint64_t dev;
+	uint64_t ino;
+	uint64_t size;
+	int64_t  mtime_sec;
+	int64_t  mtime_nsec;
+	struct zc_oaf_db_info info;
+};
+
 int zc_oaf_inspect_db(const char *db_path, struct zc_oaf_db_info *info_out)
 {
 	const char *p = (db_path && *db_path) ? db_path : ZTE_OAF_DB_DEFAULT_PATH;
+	bool use_cache = (strcmp(p, ZTE_OAF_DB_DEFAULT_PATH) == 0);
+	char rel_db[384], rel_cache[384], tmp_cache[416];
+	struct stat st;
+	bool have_stat = (stat(zc_rel_path(p, rel_db, sizeof(rel_db)), &st) == 0);
+
+	if (!have_stat) {
+		struct zc_oaf_db_info empty;
+		memset(&empty, 0, sizeof(empty));
+		empty.err_code = -errno;
+		if (info_out)
+			*info_out = empty;
+		return empty.err_code ? empty.err_code : -ENOENT;
+	}
+
+	if (use_cache) {
+		FILE *cfp = fopen(zc_rel_path(OAF_INSPECT_CACHE_PATH, rel_cache, sizeof(rel_cache)), "rb");
+		if (cfp) {
+			struct oaf_inspect_cache_rec rec;
+			size_t n = fread(&rec, 1, sizeof(rec), cfp);
+			fclose(cfp);
+			if (n == sizeof(rec) &&
+			    rec.magic == OAF_INSPECT_CACHE_MAGIC &&
+			    rec.ver == OAF_INSPECT_CACHE_VER &&
+			    rec.dev == (uint64_t)st.st_dev &&
+			    rec.ino == (uint64_t)st.st_ino &&
+			    rec.size == (uint64_t)st.st_size &&
+			    rec.mtime_sec == (int64_t)st.st_mtim.tv_sec &&
+			    rec.mtime_nsec == (int64_t)st.st_mtim.tv_nsec) {
+				if (info_out)
+					*info_out = rec.info;
+				return rec.info.err_code;
+			}
+		}
+	}
+
 	struct zc_oaf_db_info local_info;
 	int rc = load_binary_oaf_db(p, false, NULL, NULL, NULL, NULL, NULL,
 				    NULL, &local_info);
+	if (use_cache) {
+		struct oaf_inspect_cache_rec rec;
+		memset(&rec, 0, sizeof(rec));
+		rec.magic = OAF_INSPECT_CACHE_MAGIC;
+		rec.ver = OAF_INSPECT_CACHE_VER;
+		rec.dev = (uint64_t)st.st_dev;
+		rec.ino = (uint64_t)st.st_ino;
+		rec.size = (uint64_t)st.st_size;
+		rec.mtime_sec = (int64_t)st.st_mtim.tv_sec;
+		rec.mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+		rec.info = local_info;
+		snprintf(tmp_cache, sizeof(tmp_cache), "%s.tmp.%ld",
+			 zc_rel_path(OAF_INSPECT_CACHE_PATH, rel_cache, sizeof(rel_cache)),
+			 (long)getpid());
+		FILE *wfp = fopen(tmp_cache, "wb");
+		if (wfp) {
+			bool wrote = (fwrite(&rec, 1, sizeof(rec), wfp) == sizeof(rec));
+			if (fclose(wfp) == 0 && wrote) {
+				(void)rename(tmp_cache, rel_cache);
+			} else {
+				(void)unlink(tmp_cache);
+			}
+		}
+	}
 	if (info_out)
 		*info_out = local_info;
 	return rc;

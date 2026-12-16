@@ -1621,7 +1621,7 @@ int lumen_cmd_status(void)
 	struct stat st_in, st_fwd;
 	bool has_fw4_rules = (stat(LUMEN_NFT_FW4_IN, &st_in) == 0 && st_in.st_size > 0) ||
 	                     (stat(LUMEN_NFT_FW4_FWD, &st_fwd) == 0 && st_fwd.st_size > 0);
-	bool nft_active = (system("nft list table inet lumen >/dev/null 2>&1") == 0) || has_fw4_rules;
+	bool nft_active = has_fw4_rules || (system("nft list table inet lumen >/dev/null 2>&1") == 0);
 
 	json_object_object_add(root, "ok", json_object_new_boolean(1));
 	json_object_object_add(root, "version", json_object_new_string(LUMEN_VERSION));

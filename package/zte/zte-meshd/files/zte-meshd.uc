@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
 
-import { readfile, writefile, access, glob, rename, unlink, basename, mkdir, open } from 'fs';
+import { readfile, writefile, access, glob, rename, unlink, basename, mkdir, open, stat, chmod, popen } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 import * as uloop from 'uloop';
@@ -22,7 +22,14 @@ const NET_BAK_DIR = '/etc/zte-mesh-net.bak';
 const NET_PENDING_SENTINEL = '/etc/zte-mesh-net-pending';
 const DNSMASQ_HOLD_CONF = '/tmp/dnsmasq.d/zmesh-hold.conf';
 const LED_TRIG_CACHE = '/tmp/zte-mesh-led-triggers.json';
+const LED_SNAP_CACHE = '/tmp/zte-mesh-led-snapshot.json';
+const LED_MUTE_FLAG = '/var/run/zte-leds-muted';
+const SR1010_NETLED_PID = '/var/run/sr1010-netled.pid';
 const SURVEY_JSON_PATH = '/tmp/zte-mesh-survey.json';
+const FW_UPLOAD_PATH = '/tmp/zte_mesh_fw_upload.bin';
+const FW_STATE_PATH = '/tmp/zte_mesh_upgrade_state.json';
+const FW_PASS_TMP = '/tmp/zte_mesh_fw_pass.tmp';
+const FW_HELPER_BIN = '/usr/libexec/zte-mesh/zte-mesh-upgrade';
 
 /* Monotonic seconds via /proc/uptime (immune to RTC-less NTP steps) */
 function mono_time() {
@@ -160,7 +167,7 @@ function teardown_managed_wireless() {
 			changed = true;
 		}
 	}
-	for (let bh_if in [ 'mesh0', 'apclii0', 'apcli0', 'zmesh_bh_ap' ]) {
+	for (let bh_if in [ 'zmesh_bsta', 'mesh0', 'apclii0', 'apcli0', 'zmesh_bh_ap' ]) {
 		if (access(`/sys/class/net/${bh_if}`)) {
 			system(`ip link set dev ${bh_if} nomaster >/dev/null 2>&1`);
 			system(`ip link set dev ${bh_if} down >/dev/null 2>&1`);
@@ -225,11 +232,14 @@ const state = {
 	wps_led_path: '',
 	wps_led_timer: null,
 	wps_led_on: false,
+	wps_led_saved: null,
 	locate_timer: null,
 	has_local_leds: false,
 	panel_led_enabled: true,
 	panel_led_initialized: false,
-	saved_led_triggers: {},
+	panel_led_muted: access(LED_MUTE_FLAG) ? true : false,
+	remote_led_muted: false,
+	saved_led_snapshot: {},
 	onboard_inflight: false,
 	net_rollback_timer: null,
 	controller_id: '',
@@ -257,6 +267,11 @@ const state = {
 	guest_last_dur_hours: 0,
 	slave_m2_2g_ssid: '',
 	slave_m2_5g_ssid: '',
+	bsta_mac: '',
+	bsta_band: 1,
+	local_1905_radios: [],
+	local_1905_bsss: [],
+	local_1905_stas: [],
 	rrm_neighbors: [],
 	local_clients: {},
 	local_client_vap: {},
@@ -269,6 +284,7 @@ const state = {
 	roam_tx_gate: {},
 	i1905_radio_pushed: {},
 	i1905_prev_pwr_ov: {},
+	i1905_prev_radio_ov: {},
 	i1905_blocked_macs: {},
 	tp_json_cache: {},
 	port_max_spd: {},
@@ -311,13 +327,19 @@ function record_pair_progress(step, brand, mac, stage, msg) {
 		shift(state.pair_progress);
 }
 
-function derive_bh_ap_ssid() {
+function derive_bh_ap_ssid(profile) {
+	const p = profile || state.cfg || {};
+	if (length(p.bh_ssid || '') > 0)
+		return utf8_truncate(p.bh_ssid, 32);
 	const tail = uc(substr(sanitize_hex_mac(state.node_id || state.br_mac || '5a5445000001'), 6, 6));
 	return 'zmesh_bh_' + (length(tail) == 6 ? tail : '5A5445');
 }
 
 function derive_bh_ap_key(profile) {
-	const seed = lc(replace('' + (profile?.mesh_key || profile?.mesh_token || ''), /[^0-9a-fA-F]/g, ''));
+	const p = profile || state.cfg || {};
+	if (length(p.bh_key || '') >= 8)
+		return '' + p.bh_key;
+	const seed = lc(replace('' + (p.mesh_key || p.mesh_token || ''), /[^0-9a-fA-F]/g, ''));
 	if (length(seed) >= 20)
 		return substr(seed, 0, 24);
 	return substr(seed + '5a575254424841504b4559303132', 0, 24);
@@ -333,6 +355,16 @@ function has_local_triband_5gh() {
 }
 
 /* ---------------- WPS LED & Trigger-Safe Panel Indicator Control (R2-078, R2-079) ---------------- */
+
+const LED_NETDEV_MODES = [
+	'link', 'link_10', 'link_100', 'link_1000', 'link_2500', 'link_5000', 'link_10000',
+	'tx', 'rx', 'half_duplex', 'full_duplex'
+];
+
+function is_led_exempt(lc_name) {
+	/* Never mute optical LOS fault alarm LEDs */
+	return index(lc_name, 'los') >= 0;
+}
 
 function resolve_wps_led() {
 	for (let pat in [ '/sys/class/leds/*wps*', '/sys/class/leds/*mesh*' ]) {
@@ -351,6 +383,159 @@ function read_active_led_trigger(trig_path) {
 	return m ? m[1] : '';
 }
 
+function read_sysfs_trim(path) {
+	const raw = readfile(path);
+	return (raw != null) ? trim('' + raw) : '';
+}
+
+function capture_led_entry(lp) {
+	const trig = access(`${lp}/trigger`) ? (read_active_led_trigger(`${lp}/trigger`) || 'none') : 'none';
+	const snap = {
+		trigger: trig,
+		brightness: access(`${lp}/brightness`) ? (read_sysfs_trim(`${lp}/brightness`) || '0') : '0',
+		max_brightness: access(`${lp}/max_brightness`) ? (read_sysfs_trim(`${lp}/max_brightness`) || '1') : '1'
+	};
+	if (access(`${lp}/multi_intensity`)) {
+		const mi = read_sysfs_trim(`${lp}/multi_intensity`);
+		if (length(mi) > 0)
+			snap.multi_intensity = mi;
+	}
+	if (trig == 'netdev') {
+		snap.device_name = read_sysfs_trim(`${lp}/device_name`);
+		snap.interval = read_sysfs_trim(`${lp}/interval`);
+		const modes = {};
+		for (let m in LED_NETDEV_MODES) {
+			if (access(`${lp}/${m}`) && read_sysfs_trim(`${lp}/${m}`) == '1')
+				modes[m] = '1';
+		}
+		snap.modes = modes;
+	} else if (trig == 'timer' || trig == 'oneshot') {
+		snap.delay_on = read_sysfs_trim(`${lp}/delay_on`);
+		snap.delay_off = read_sysfs_trim(`${lp}/delay_off`);
+	} else if (trig == 'heartbeat') {
+		snap.invert = read_sysfs_trim(`${lp}/invert`);
+	} else if (trig == 'usbport') {
+		const ports = {};
+		for (let pp in (glob(`${lp}/ports/*`) || [])) {
+			if (read_sysfs_trim(pp) == '1')
+				ports[basename(pp)] = '1';
+		}
+		snap.ports = ports;
+	} else if (trig == 'gpio') {
+		snap.gpio = read_sysfs_trim(`${lp}/gpio`);
+		snap.inverted = read_sysfs_trim(`${lp}/inverted`);
+	} else if (trig == 'port_state') {
+		snap.port_state = read_sysfs_trim(`${lp}/port_state`);
+	}
+	return snap;
+}
+
+function load_uci_led_sysfs_set() {
+	const set = {};
+	const uci = cursor();
+	if (uci.load('system')) {
+		uci.foreach('system', 'led', (s) => {
+			if (length('' + (s.sysfs || '')) > 0)
+				set['' + s.sysfs] = true;
+		});
+	}
+	return set;
+}
+
+function load_led_snapshot_cache() {
+	if (length(keys(state.saved_led_snapshot)) == 0 && access(LED_SNAP_CACHE)) {
+		try {
+			const cached = json(readfile(LED_SNAP_CACHE) || '{}');
+			if (type(cached) == 'object')
+				state.saved_led_snapshot = cached;
+		} catch (e) {}
+	}
+}
+
+function save_led_snapshot_cache() {
+	const tmp = `${LED_SNAP_CACHE}.tmp`;
+	if (writefile(tmp, sprintf('%J', state.saved_led_snapshot)))
+		rename(tmp, LED_SNAP_CACHE);
+}
+
+function restore_led_entry(lp, snap) {
+	if (type(snap) != 'object')
+		return;
+	if (snap.multi_intensity && access(`${lp}/multi_intensity`))
+		writefile(`${lp}/multi_intensity`, `${snap.multi_intensity}\n`);
+
+	const trig = '' + (snap.trigger || 'none');
+	if (trig != 'none' && access(`${lp}/trigger`)) {
+		writefile(`${lp}/trigger`, `${trig}\n`);
+		if (trig == 'netdev') {
+			if (length(snap.device_name || '') > 0 && access(`${lp}/device_name`))
+				writefile(`${lp}/device_name`, `${snap.device_name}\n`);
+			if (type(snap.modes) == 'object') {
+				for (let m, v in snap.modes) {
+					if (v == '1' && access(`${lp}/${m}`))
+						writefile(`${lp}/${m}`, '1\n');
+				}
+			}
+			if (length(snap.interval || '') > 0 && access(`${lp}/interval`))
+				writefile(`${lp}/interval`, `${snap.interval}\n`);
+		} else if (trig == 'timer' || trig == 'oneshot') {
+			if (length(snap.delay_on || '') > 0 && access(`${lp}/delay_on`))
+				writefile(`${lp}/delay_on`, `${snap.delay_on}\n`);
+			if (length(snap.delay_off || '') > 0 && access(`${lp}/delay_off`))
+				writefile(`${lp}/delay_off`, `${snap.delay_off}\n`);
+		} else if (trig == 'heartbeat') {
+			if (length(snap.invert || '') > 0 && access(`${lp}/invert`))
+				writefile(`${lp}/invert`, `${snap.invert}\n`);
+		} else if (trig == 'usbport') {
+			if (type(snap.ports) == 'object') {
+				for (let p, v in snap.ports) {
+					if (v == '1' && access(`${lp}/ports/${p}`))
+						writefile(`${lp}/ports/${p}`, '1\n');
+				}
+			}
+		} else if (trig == 'gpio') {
+			if (length(snap.gpio || '') > 0 && access(`${lp}/gpio`))
+				writefile(`${lp}/gpio`, `${snap.gpio}\n`);
+			if (length(snap.inverted || '') > 0 && access(`${lp}/inverted`))
+				writefile(`${lp}/inverted`, `${snap.inverted}\n`);
+		} else if (trig == 'port_state') {
+			if (length(snap.port_state || '') > 0 && access(`${lp}/port_state`))
+				writefile(`${lp}/port_state`, `${snap.port_state}\n`);
+		}
+		/* Never force brightness=1 after restoring a kernel trigger (usbport/phy0tpt/netdev/timer) */
+		return;
+	}
+
+	if (access(`${lp}/trigger`))
+		writefile(`${lp}/trigger`, 'none\n');
+	if (access(`${lp}/brightness`) && snap.brightness != null)
+		writefile(`${lp}/brightness`, `${snap.brightness}\n`);
+}
+
+function signal_sr1010_netled() {
+	const pid_s = read_sysfs_trim(SR1010_NETLED_PID);
+	if (match(pid_s, /^[0-9]+$/))
+		system(`kill -USR1 ${pid_s} >/dev/null 2>&1`);
+}
+
+function restore_wps_led_state(p) {
+	if (!p || !access(`${p}/brightness`))
+		return;
+	if (state.panel_led_muted || access(LED_MUTE_FLAG)) {
+		if (access(`${p}/trigger`))
+			writefile(`${p}/trigger`, 'none\n');
+		writefile(`${p}/brightness`, '0\n');
+		state.wps_led_saved = null;
+		return;
+	}
+	if (type(state.wps_led_saved) == 'object') {
+		restore_led_entry(p, state.wps_led_saved);
+		state.wps_led_saved = null;
+	} else {
+		writefile(`${p}/brightness`, '0\n');
+	}
+}
+
 function set_wps_led(mode) {
 	if (!state.wps_led_path)
 		state.wps_led_path = resolve_wps_led();
@@ -362,89 +547,152 @@ function set_wps_led(mode) {
 	if (!p || !access(`${p}/brightness`))
 		return;
 
-	writefile(`${p}/trigger`, 'none\n');
+	if (mode == 'blink' || mode == 'solid5s') {
+		if (!state.wps_led_saved && !state.panel_led_muted)
+			state.wps_led_saved = capture_led_entry(p);
+		if (access(`${p}/trigger`))
+			writefile(`${p}/trigger`, 'none\n');
+	}
+
 	if (mode == 'blink') {
+		const max_b = state.wps_led_saved?.max_brightness || '1';
 		state.wps_led_on = true;
-		writefile(`${p}/brightness`, '1\n');
+		writefile(`${p}/brightness`, `${max_b}\n`);
 		let tick;
 		tick = () => {
 			if (mono_time() >= state.pair_until && !state.onboard_inflight) {
-				writefile(`${p}/brightness`, '0\n');
+				state.wps_led_timer = null;
+				restore_wps_led_state(p);
 				return;
 			}
 			state.wps_led_on = !state.wps_led_on;
-			writefile(`${p}/brightness`, state.wps_led_on ? '1\n' : '0\n');
+			writefile(`${p}/brightness`, state.wps_led_on ? `${max_b}\n` : '0\n');
 			state.wps_led_timer = uloop.timer(220, tick);
 		};
 		state.wps_led_timer = uloop.timer(220, tick);
 	} else if (mode == 'solid5s') {
-		writefile(`${p}/brightness`, '1\n');
+		const max_b = state.wps_led_saved?.max_brightness || '1';
+		writefile(`${p}/brightness`, `${max_b}\n`);
 		state.wps_led_timer = uloop.timer(5000, () => {
-			writefile(`${p}/brightness`, '0\n');
+			state.wps_led_timer = null;
+			restore_wps_led_state(p);
 		});
 	} else {
-		writefile(`${p}/brightness`, '0\n');
+		restore_wps_led_state(p);
 	}
 }
 
 function has_panel_leds() {
 	for (let lp in (glob('/sys/class/leds/*') || [])) {
 		const nm = lc(basename(lp));
-		if (index(nm, 'los') < 0 && access(`${lp}/brightness`))
+		if (!is_led_exempt(nm) && access(`${lp}/brightness`))
 			return true;
 	}
 	return false;
 }
 
 function set_panel_leds(enable, persist_uci) {
-	state.panel_led_enabled = !!enable;
+	const want_on = !!enable;
+	state.panel_led_enabled = want_on;
 	state.panel_led_initialized = true;
-	if (access(LED_TRIG_CACHE) && length(keys(state.saved_led_triggers)) == 0) {
-		try {
-			const cached = json(readfile(LED_TRIG_CACHE) || '{}');
-			if (type(cached) == 'object')
-				state.saved_led_triggers = cached;
-		} catch (e) {}
-	}
-
-	for (let lp in (glob('/sys/class/leds/*') || [])) {
-		const nm = lc(basename(lp));
-		if (index(nm, 'los') >= 0)
-			continue;
-		if (!enable) {
-			if (access(`${lp}/trigger`)) {
-				const cur_t = read_active_led_trigger(`${lp}/trigger`);
-				if (cur_t && cur_t != 'none')
-					state.saved_led_triggers[nm] = cur_t;
-				writefile(`${lp}/trigger`, 'none\n');
-			}
-			if (access(`${lp}/brightness`))
-				writefile(`${lp}/brightness`, '0\n');
-		} else {
-			const orig_t = state.saved_led_triggers[nm];
-			if (orig_t && access(`${lp}/trigger`)) {
-				writefile(`${lp}/trigger`, `${orig_t}\n`);
-			} else if (access(`${lp}/brightness`) && index(nm, 'wps') < 0) {
-				writefile(`${lp}/brightness`, '1\n');
-			}
-		}
-	}
-
-	if (!enable)
-		writefile(LED_TRIG_CACHE, sprintf('%J', state.saved_led_triggers));
-	else if (access(LED_TRIG_CACHE))
-		unlink(LED_TRIG_CACHE);
 
 	if (persist_uci) {
 		const uci = cursor();
 		if (uci.load('zte_mesh')) {
-			uci.set('zte_mesh', 'global', 'led_enabled', enable ? '1' : '0');
+			uci.set('zte_mesh', 'global', 'led_enabled', want_on ? '1' : '0');
 			uci.commit('zte_mesh');
 		}
-		state.cfg.led_enabled = !!enable;
+		state.cfg.led_enabled = want_on;
 	}
+
+	if (!state.has_local_leds) {
+		if (state.net_configured)
+			bus_call('zte.mesh.net', 'configure', { local_led_on: want_on });
+		return;
+	}
+
+	if (state.locate_timer) {
+		state.locate_timer.cancel();
+		state.locate_timer = null;
+	}
+
+	if (!want_on) {
+		/* Stop any active WPS blink timer so it cannot re-light LEDs while muted */
+		if (state.wps_led_timer) {
+			state.wps_led_timer.cancel();
+			state.wps_led_timer = null;
+		}
+		/* Load any persisted pre-mute snapshot first so repeated led_off never overwrites originals with 0 */
+		load_led_snapshot_cache();
+		if (type(state.wps_led_saved) == 'object' && length(state.wps_led_path || '') > 0) {
+			const wps_nm = basename(state.wps_led_path);
+			if (!state.saved_led_snapshot[wps_nm])
+				state.saved_led_snapshot[wps_nm] = state.wps_led_saved;
+		}
+		state.wps_led_saved = null;
+		writefile(LED_MUTE_FLAG, '1\n');
+
+		let snap_dirty = false;
+		for (let lp in (glob('/sys/class/leds/*') || [])) {
+			const raw_nm = basename(lp);
+			const lc_nm = lc(raw_nm);
+			if (is_led_exempt(lc_nm))
+				continue;
+			if (!state.saved_led_snapshot[raw_nm]) {
+				state.saved_led_snapshot[raw_nm] = capture_led_entry(lp);
+				snap_dirty = true;
+			}
+			if (access(`${lp}/trigger`))
+				writefile(`${lp}/trigger`, 'none\n');
+			if (access(`${lp}/brightness`))
+				writefile(`${lp}/brightness`, '0\n');
+		}
+		state.panel_led_muted = true;
+		if (snap_dirty || !access(LED_SNAP_CACHE))
+			save_led_snapshot_cache();
+		signal_sr1010_netled();
+	} else {
+		/*
+		 * Zero-touch native LED invariant:
+		 * Never write /sys/class/leds/* unless we previously muted/overrode them.
+		 */
+		const had_mute = state.panel_led_muted || access(LED_MUTE_FLAG) ||
+				 access(LED_SNAP_CACHE) || length(keys(state.saved_led_snapshot)) > 0;
+		if (had_mute) {
+			load_led_snapshot_cache();
+			if (access(LED_MUTE_FLAG))
+				unlink(LED_MUTE_FLAG);
+
+			const uci_leds = load_uci_led_sysfs_set();
+			let need_init_led = false;
+			for (let lp in (glob('/sys/class/leds/*') || [])) {
+				const raw_nm = basename(lp);
+				const lc_nm = lc(raw_nm);
+				if (is_led_exempt(lc_nm))
+					continue;
+				if (uci_leds[raw_nm]) {
+					need_init_led = true;
+					continue;
+				}
+				const snap = state.saved_led_snapshot[raw_nm];
+				if (snap)
+					restore_led_entry(lp, snap);
+			}
+			if (need_init_led && access('/etc/init.d/led'))
+				system('/etc/init.d/led start >/dev/null 2>&1');
+			signal_sr1010_netled();
+
+			state.saved_led_snapshot = {};
+			state.panel_led_muted = false;
+			if (access(LED_SNAP_CACHE))
+				unlink(LED_SNAP_CACHE);
+		}
+		if (access(LED_TRIG_CACHE))
+			unlink(LED_TRIG_CACHE);
+	}
+
 	if (state.net_configured)
-		bus_call('zte.mesh.net', 'configure', { local_led_on: !!enable });
+		bus_call('zte.mesh.net', 'configure', { local_led_on: want_on });
 }
 
 function locate_panel_leds(cycles) {
@@ -455,30 +703,48 @@ function locate_panel_leds(cycles) {
 	let step = 0;
 	const total = (cycles || 5) * 2;
 	const leds = [];
-	for (let lp in glob('/sys/class/leds/*')) {
-		const nm = lc(basename(lp));
-		if (index(nm, 'los') < 0 && access(`${lp}/brightness`))
-			push(leds, lp);
+	for (let lp in (glob('/sys/class/leds/*') || [])) {
+		const raw_nm = basename(lp);
+		const lc_nm = lc(raw_nm);
+		if (!is_led_exempt(lc_nm) && index(lc_nm, 'wps') < 0 && access(`${lp}/brightness`))
+			push(leds, { path: lp, name: raw_nm });
 	}
 	if (!length(leds))
 		return;
 
+	/* Capture native state before hijacking triggers for blink; preserve pre-mute snapshot if already muted */
+	load_led_snapshot_cache();
+	let snap_dirty = false;
+	if (!state.panel_led_muted) {
+		for (let item in leds) {
+			if (!state.saved_led_snapshot[item.name]) {
+				state.saved_led_snapshot[item.name] = capture_led_entry(item.path);
+				snap_dirty = true;
+			}
+		}
+		writefile(LED_MUTE_FLAG, 'locate\n');
+		state.panel_led_muted = true;
+		snap_dirty = true;
+	}
+	if (snap_dirty)
+		save_led_snapshot_cache();
+
+	for (let item in leds) {
+		if (access(`${item.path}/trigger`))
+			writefile(`${item.path}/trigger`, 'none\n');
+	}
+
 	let blink_step;
 	blink_step = () => {
 		if (step >= total) {
-			set_panel_leds(state.panel_led_enabled);
+			state.locate_timer = null;
+			set_panel_leds(state.panel_led_enabled, false);
 			return;
 		}
 		const on = ((step % 2) == 0);
-		for (let lp in leds) {
-			if (step == 0 && access(`${lp}/trigger`)) {
-				const nm = lc(basename(lp));
-				const ct = read_active_led_trigger(`${lp}/trigger`);
-				if (ct && ct != 'none' && !state.saved_led_triggers[nm])
-					state.saved_led_triggers[nm] = ct;
-				writefile(`${lp}/trigger`, 'none\n');
-			}
-			writefile(`${lp}/brightness`, on ? '1\n' : '0\n');
+		for (let item in leds) {
+			const max_b = state.saved_led_snapshot[item.name]?.max_brightness || '1';
+			writefile(`${item.path}/brightness`, on ? `${max_b}\n` : '0\n');
 		}
 		step++;
 		state.locate_timer = uloop.timer(400, blink_step);
@@ -692,6 +958,35 @@ function detect_wan_eth_candidate() {
 	return access(`/sys/class/net/${wdev}`) ? wdev : '';
 }
 
+function pin_br_lan_mac_if_unset(mac_raw, apply_live) {
+	const mac_lc = lc(trim('' + (mac_raw || '')));
+	if (!is_valid_mac_colon(mac_lc) || mac_lc == '02:00:5a:54:45:01')
+		return false;
+	const uci = cursor();
+	let updated = false;
+	if (uci.load('network')) {
+		let br_sec = null;
+		let cur_mac = '';
+		uci.foreach('network', 'device', (d) => {
+			if (d.name == 'br-lan' && !br_sec) {
+				br_sec = d['.name'];
+				cur_mac = lc(trim('' + (d.macaddr || '')));
+			}
+		});
+		if (br_sec && !is_valid_mac_colon(cur_mac)) {
+			uci.set('network', br_sec, 'macaddr', mac_lc);
+			uci.commit('network');
+			updated = true;
+		}
+	}
+	if (apply_live) {
+		const live_mac = lc(trim(readfile('/sys/class/net/br-lan/address') || ''));
+		if (length(live_mac) == 17 && live_mac != mac_lc)
+			system(`ip link set dev br-lan address ${mac_lc} >/dev/null 2>&1`);
+	}
+	return updated;
+}
+
 function detect_identity() {
 	let cfg_br_mac = '';
 	const uci = cursor();
@@ -705,9 +1000,19 @@ function detect_identity() {
 		const ip_s = (type(raw_ip) == 'array') ? (raw_ip[0] || '') : ('' + (raw_ip || ''));
 		state.lan_static_ip = split(ip_s, '/')[0] || '';
 	}
+	if (!length(cfg_br_mac)) {
+		const zu = cursor();
+		if (zu.load('zte_mesh')) {
+			const saved_tp_al = lc(trim('' + (zu.get('zte_mesh', 'global', 'tp_al_mac') || '')));
+			if (is_valid_mac_colon(saved_tp_al) && saved_tp_al != '02:00:5a:54:45:01') {
+				cfg_br_mac = saved_tp_al;
+				pin_br_lan_mac_if_unset(saved_tp_al, true);
+			}
+		}
+	}
 	state.br_mac = length(cfg_br_mac) ? cfg_br_mac :
-		       trim(readfile('/sys/class/net/br-lan/address') ||
-			    readfile('/sys/class/net/eth0/address') || '02:00:5a:54:45:01');
+		       lc(trim(readfile('/sys/class/net/br-lan/address') ||
+			       readfile('/sys/class/net/eth0/address') || '02:00:5a:54:45:01'));
 	state.node_id = sanitize_hex_mac(state.br_mac);
 	state.model = trim(readfile('/tmp/sysinfo/model') || 'ZTE Mesh Node');
 	state.has_local_leds = has_panel_leds();
@@ -729,19 +1034,20 @@ function detect_identity() {
 	state.ip = lan_st?.['ipv4-address']?.[0]?.address || '0.0.0.0';
 }
 
-function broadcast_cluster_led_state(enable) {
-	if (state.has_local_leds)
+function broadcast_cluster_led_state(enable, persist_peers, skip_local) {
+	if (!skip_local)
 		set_panel_leds(enable, false);
 	if (state.role != 'controller' && state.role != 'master')
 		return;
 	const cmd = enable ? 'led_on' : 'led_off';
+	const do_persist = !!persist_peers;
 	for (let pid, peer in state.peers) {
 		peer.light_state = enable ? 1 : 0;
 		peer.led_state = enable ? 'on' : 'off';
 		bus_call('zte.mesh.net', 'send', {
 			dst_ip: (peer.ip && peer.ip != '0.0.0.0') ? peer.ip : '239.255.76.15',
 			also_l2: true,
-			payload: sprintf('%J', { type: 'node_cmd', target: pid, cmd: cmd, persist: false })
+			payload: sprintf('%J', { type: 'node_cmd', target: pid, cmd: cmd, persist: do_persist })
 		});
 	}
 	const p1905 = bus_call('zte.mesh.net', 'peers_1905');
@@ -847,12 +1153,15 @@ function evaluate_schedules() {
 		}
 	}
 
+	if (!state.cfg.enabled)
+		mute_led = false;
+
 	if (mute_led != state.sched_mute_led) {
 		state.sched_mute_led = mute_led;
 		if (mute_led)
-			broadcast_cluster_led_state(false);
-		else if (state.cfg.led_enabled !== false)
-			broadcast_cluster_led_state(true);
+			broadcast_cluster_led_state(false, false, false);
+		else if (state.cfg.led_enabled !== false && !state.remote_led_muted)
+			broadcast_cluster_led_state(true, false, false);
 	}
 
 	const changed = guest_expired_now ||
@@ -953,15 +1262,16 @@ function build_i1905_bss_slots() {
 			break;
 	}
 
-	if ((state.role == 'controller') && state.cfg.oem_direct_pair &&
-	    state.cfg.backhaul_mode != 'wired' && length(slots) < 7) {
+	const want_bh_slot = ((state.role == 'controller' && state.cfg.oem_direct_pair) ||
+			      (state.role == 'agent' && length(state.cfg.bh_ssid || '') > 0 && length(state.cfg.bh_key || '') >= 8));
+	if (want_bh_slot && state.cfg.backhaul_mode != 'wired' && length(slots) < 7) {
 		push(slots, {
 			enabled: true,
 			band_mask: (state.cfg.backhaul_band == '2g') ? 0x01 : 0x02,
 			is_backhaul: true,
-			ssid: derive_bh_ap_ssid(),
+			ssid: derive_bh_ap_ssid(state.cfg),
 			key: derive_bh_ap_key(state.cfg),
-			encryption: 'psk2',
+			encryption: state.cfg.bh_enc || 'psk2',
 			hidden: true
 		});
 	}
@@ -994,6 +1304,43 @@ function build_enrolled_mac_list() {
 			push(list, m);
 		}
 	}
+	return list;
+}
+
+function build_tp_enrolled_mac_list() {
+	const list = [];
+	const seen = {};
+	for (let id, e in (state.cfg.enrolled || {})) {
+		if (e?.proto != 'tplink-easymesh' && e?.vendor != 'TP-Link')
+			continue;
+		const m = is_valid_mac_colon(e?.mac || '') ? lc(e.mac) : format_colon_mac(id);
+		if (length(m) == 17 && !seen[m]) {
+			seen[m] = true;
+			push(list, m);
+		}
+	}
+	return list;
+}
+
+function build_tp_token_candidates() {
+	const list = [];
+	const seen = {};
+	const add = (s) => {
+		const v = '' + (s || '');
+		if (!length(v) || seen[v] || length(list) >= 6)
+			return;
+		seen[v] = true;
+		push(list, v);
+	};
+	add(state.cfg.tp_token_ssid);
+	for (let id, e in (state.cfg.enrolled || {})) {
+		if (e?.proto == 'tplink-easymesh' || e?.vendor == 'TP-Link')
+			add(e?.token_ssid);
+	}
+	add(state.cfg.ssid);
+	for (let hs in (state.cfg.tp_token_hist || []))
+		add(hs);
+	add('ZWRT');
 	return list;
 }
 
@@ -1114,16 +1461,28 @@ function sync_transport_config(extra) {
 		wps_gate_1905: !!state.cfg.wps_gate_1905,
 		ieee80211k: !!state.cfg.ieee80211k,
 		ieee80211v: !!state.cfg.ieee80211v,
+		smart_connect: !!state.cfg.smart_connect,
+		tp_token_ssid: state.cfg.tp_token_ssid || '',
+		tp_token_ssids: is_ctrl ? build_tp_token_candidates() : [],
 		band_steer: !!state.cfg.band_steer,
 		roam_force: !!state.cfg.roam_force,
 		wifi5_compat: !!state.cfg.wifi5_compat,
 		local_led_on: !!state.panel_led_enabled,
 		acl_policy: (state.cfg.acl_mode == 'allow') ? 1 : ((state.cfg.acl_mode == 'deny') ? 2 : 0),
 		enrolled_macs: is_ctrl ? build_enrolled_mac_list() : [],
+		tp_enrolled_macs: is_ctrl ? build_tp_enrolled_mac_list() : [],
 		beacon_int: +(state.cfg.beacon_interval || 100),
 		roam_rssi_2g: +(state.cfg.roam_rssi_2g || -78),
 		roam_rssi_5g: +(state.cfg.roam_rssi_5g || -74),
-		bss_slots: is_ctrl ? build_i1905_bss_slots() : []
+		primary_vid: +(state.cfg.primary_vid || 0),
+		guest_vid: +(state.cfg.guest_vid || 0),
+		bsta_mac: state.bsta_mac || '',
+		bsta_band: +(state.bsta_band || 1),
+		uplink_speed_mbps: +(state.wired_bh_speed || 1000),
+		local_radios: state.local_1905_radios || [],
+		local_bsss: state.local_1905_bsss || [],
+		local_stas: state.local_1905_stas || [],
+		bss_slots: (is_ctrl || state.role == 'agent') ? build_i1905_bss_slots() : []
 	};
 	if (is_ctrl && state.cfg.enabled) {
 		args.onboard_bundle = build_onboard_bundle_json();
@@ -1162,22 +1521,43 @@ function persist_enrolled_peer(mac_raw, vendor, proto, model) {
 		uci.set('zte_mesh', sec, 'cfg_hash', cur_hash);
 		if (!uci.get('zte_mesh', sec, 'paired_at'))
 			uci.set('zte_mesh', sec, 'paired_at', '' + time());
+		if (p_str == 'tplink-easymesh' || v_str == 'TP-Link') {
+			const eff_tok = uci.get('zte_mesh', 'global', 'tp_token_ssid') || state.cfg.ssid || '';
+			if (!length(uci.get('zte_mesh', 'global', 'tp_token_ssid') || '') && length(eff_tok) > 0) {
+				uci.set('zte_mesh', 'global', 'tp_token_ssid', eff_tok);
+				state.cfg.tp_token_ssid = eff_tok;
+			}
+			if (!length(uci.get('zte_mesh', sec, 'token_ssid') || '') && length(eff_tok) > 0)
+				uci.set('zte_mesh', sec, 'token_ssid', eff_tok);
+			if (!is_valid_mac_colon(lc(trim('' + (uci.get('zte_mesh', 'global', 'tp_al_mac') || '')))) &&
+			    is_valid_mac_colon(state.br_mac) && state.br_mac != '02:00:5a:54:45:01') {
+				uci.set('zte_mesh', 'global', 'tp_al_mac', state.br_mac);
+				state.cfg.tp_al_mac = state.br_mac;
+			}
+			pin_br_lan_mac_if_unset(state.cfg.tp_al_mac || state.br_mac, false);
+		}
 		uci.commit('zte_mesh');
 	}
 
 	if (!state.cfg.enrolled)
 		state.cfg.enrolled = {};
 	const prev_model = state.cfg.enrolled[nid]?.model || '';
+	const prev_tok = state.cfg.enrolled[nid]?.token_ssid || '';
 	state.cfg.enrolled[nid] = {
 		node_id: nid,
 		mac: mac_lc,
 		vendor: v_str,
 		proto: p_str,
 		model: (length(m_str) && m_str != 'IEEE 1905.1 Device') ? m_str : prev_model,
-		cfg_hash: cur_hash
+		cfg_hash: cur_hash,
+		token_ssid: length(prev_tok) ? prev_tok : ((p_str == 'tplink-easymesh' || v_str == 'TP-Link') ? (state.cfg.tp_token_ssid || state.cfg.ssid || '') : '')
 	};
 
-	sync_transport_config({ enrolled_macs: build_enrolled_mac_list() });
+	sync_transport_config({
+		enrolled_macs: build_enrolled_mac_list(),
+		tp_enrolled_macs: build_tp_enrolled_mac_list(),
+		tp_token_ssids: build_tp_token_candidates()
+	});
 	return true;
 }
 
@@ -1243,7 +1623,8 @@ function load_config() {
 			proto: s.proto || 'easymesh',
 			model: s.model || '',
 			cfg_hash: s.cfg_hash || '',
-			paired_at: +(s.paired_at || 0)
+			paired_at: +(s.paired_at || 0),
+			token_ssid: s.token_ssid || ''
 		};
 	});
 
@@ -1267,6 +1648,9 @@ function load_config() {
 		encryption_5gh: g.encryption_5gh || g.encryption_5g || g.encryption || 'sae-mixed',
 		hidden: g.hidden == '1',
 		smart_connect: g.smart_connect != '0',
+		tp_token_ssid: g.tp_token_ssid || '',
+		tp_al_mac: is_valid_mac_colon(lc(trim('' + (g.tp_al_mac || '')))) ? lc(trim('' + g.tp_al_mac)) : '',
+		tp_token_hist: (type(g.tp_token_hist) == 'array') ? g.tp_token_hist : (length(g.tp_token_hist || '') ? [ '' + g.tp_token_hist ] : []),
 		essid_suffix: g.essid_suffix || '-5G',
 		mlo_enable: g.mlo_enable != '0',
 		wifi5_compat: g.wifi5_compat == '1',
@@ -1292,6 +1676,14 @@ function load_config() {
 		backhaul_mode: g.backhaul_mode || 'auto',
 		backhaul_band: g.backhaul_band || '5g',
 		backhaul_channel: g.backhaul_channel || '36',
+		bh_ssid: g.bh_ssid || '',
+		bh_key: g.bh_key || '',
+		bh_enc: g.bh_enc || 'psk2',
+		bsta_ssid: g.bsta_ssid || '',
+		bsta_key: g.bsta_key || '',
+		bsta_enc: g.bsta_enc || 'psk2',
+		primary_vid: +(g.primary_vid || 0),
+		guest_vid: +(g.guest_vid || 0),
 		mesh_id: g.mesh_id || 'ZWRT-11S-BACKHAUL',
 		mesh_key: g.mesh_key || '',
 		mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
@@ -1308,9 +1700,20 @@ function load_config() {
 		overrides: {}
 	};
 
-	if (state.has_local_leds && !state.sched_mute_led &&
-	    (!state.panel_led_initialized || state.panel_led_enabled != state.cfg.led_enabled)) {
-		set_panel_leds(state.cfg.led_enabled, false);
+	const effective_led_on = state.cfg.led_enabled && !state.sched_mute_led && !state.remote_led_muted;
+	if (!effective_led_on) {
+		if (!state.panel_led_initialized || state.panel_led_enabled ||
+		    (state.has_local_leds && !state.panel_led_muted))
+			set_panel_leds(false, false);
+	} else {
+		/* Default/ON state: zero-touch native router LEDs unless recovering from active mute */
+		state.panel_led_enabled = true;
+		state.panel_led_initialized = true;
+		if (state.has_local_leds &&
+		    (state.panel_led_muted || access(LED_MUTE_FLAG) || access(LED_SNAP_CACHE)))
+			set_panel_leds(true, false);
+		else if (access(LED_TRIG_CACHE))
+			unlink(LED_TRIG_CACHE);
 	}
 
 	uci.foreach('zte_mesh', 'node', (n) => {
@@ -1352,6 +1755,53 @@ function load_config() {
 
 	if (state.role == 'agent' && length(state.cfg.controller_id) == 12 && !length(state.controller_id))
 		state.controller_id = state.cfg.controller_id;
+
+	/* Lock TP-Link pairing identity (tp_token_ssid, tp_al_mac, br-lan macaddr & SSID history) across SSID renames and keep-settings sysupgrade */
+	if (state.role == 'controller' || state.role == 'master') {
+		let has_tp_enr = false;
+		for (let _nid, _e in (state.cfg.enrolled || {})) {
+			if (_e?.proto == 'tplink-easymesh' || _e?.vendor == 'TP-Link') {
+				has_tp_enr = true;
+				break;
+			}
+		}
+		if (has_tp_enr) {
+			let tp_dirty = false;
+			const u2 = cursor();
+			const u2_ok = u2.load('zte_mesh');
+			if (!length(state.cfg.tp_token_ssid) && length(state.cfg.ssid || '') > 0) {
+				state.cfg.tp_token_ssid = state.cfg.ssid;
+				if (u2_ok) {
+					u2.set('zte_mesh', 'global', 'tp_token_ssid', state.cfg.ssid);
+					tp_dirty = true;
+				}
+			}
+			if (!length(state.cfg.tp_al_mac) &&
+			    is_valid_mac_colon(state.br_mac) && state.br_mac != '02:00:5a:54:45:01') {
+				state.cfg.tp_al_mac = state.br_mac;
+				if (u2_ok) {
+					u2.set('zte_mesh', 'global', 'tp_al_mac', state.br_mac);
+					tp_dirty = true;
+				}
+			}
+			if (length(state.cfg.ssid || '') > 0 && state.cfg.ssid != state.cfg.tp_token_ssid &&
+			    !(state.cfg.ssid in (state.cfg.tp_token_hist || []))) {
+				const nh = [ state.cfg.ssid ];
+				for (let hs in (state.cfg.tp_token_hist || [])) {
+					if (length(nh) < 4 && length(hs || '') > 0 && !(hs in nh))
+						push(nh, '' + hs);
+				}
+				state.cfg.tp_token_hist = nh;
+				if (u2_ok) {
+					u2.set('zte_mesh', 'global', 'tp_token_hist', nh);
+					tp_dirty = true;
+				}
+			}
+			if (tp_dirty)
+				u2.commit('zte_mesh');
+			pin_br_lan_mac_if_unset(state.cfg.tp_al_mac || state.br_mac, false);
+		}
+	}
 
 	evaluate_schedules();
 	sync_transport_config();
@@ -1452,8 +1902,10 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		writefile(WIRELESS_PENDING_SENTINEL, '' + mono_time());
 	}
 
-	const bh_ap_ssid = derive_bh_ap_ssid();
+	const bh_ap_ssid = derive_bh_ap_ssid(profile);
 	const bh_ap_key = derive_bh_ap_key(profile);
+	const use_em_bsta = (state.role == 'agent' &&
+			     (profile.arch_mode == 'easymesh_std' || length(profile.bsta_ssid || '') > 0));
 
 	state.hal.set_woe(profile.woe_offload);
 	if (state.hal.custom_wireless && type(state.hal.apply_wireless) == 'function') {
@@ -1535,7 +1987,7 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		const dis = ((node_ov?.[`${bkey}_disabled`] ?? node_ov?.[`${fb_bkey}_disabled`]) == '1') ? '1' : '0';
 		let chan = node_ov?.[`${bkey}_channel`] || node_ov?.[`${fb_bkey}_channel`] || r.channel || 'auto';
 		if (!bh_created && !is_5gh && r.band == profile.backhaul_band &&
-		    profile.backhaul_mode != 'wired' && profile.arch_mode != 'zte_oem_1905')
+		    profile.backhaul_mode != 'wired' && profile.arch_mode != 'zte_oem_1905' && !use_em_bsta)
 			chan = profile.backhaul_channel || '36';
 
 		const req_ht = node_ov?.[`${bkey}_htmode`] || node_ov?.[`${fb_bkey}_htmode`] || r.htmode;
@@ -1593,8 +2045,22 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 			uci.set('wireless', ap_sec, 'mode', 'ap');
 			if (use_wifi7_mld)
 				uci.set('wireless', ap_sec, 'mld', 'zmesh_mld_main');
-			if (r.supports_wds && profile.backhaul_mode != 'wired')
+			const want_split_bh_ap = ((state.role == 'controller' && profile.oem_direct_pair) ||
+						  (state.role == 'agent' && length(profile.bh_ssid || '') > 0 && length(profile.bh_key || '') >= 8)) &&
+						 r.supports_wds && profile.backhaul_mode != 'wired' &&
+						 length(bh_ap_ssid) > 0 && length(bh_ap_key) >= 9;
+			if (r.supports_wds && profile.backhaul_mode != 'wired') {
 				uci.set('wireless', ap_sec, 'wds', '1');
+				uci.set('wireless', ap_sec, 'multi_ap', want_split_bh_ap ? '2' : '3');
+				uci.set('wireless', ap_sec, 'multi_ap_profile', '2');
+				if (want_split_bh_ap) {
+					uci.set('wireless', ap_sec, 'multi_ap_backhaul_ssid', bh_ap_ssid);
+					uci.set('wireless', ap_sec, 'multi_ap_backhaul_key', bh_ap_key);
+				}
+			}
+			/* E6-102 Counter-Proof: Enable WPS PBC on visible 2.4G/5G fronthaul VAPs without wps_independent */
+			if (!profile.hidden && r.band != '6g' && use_key)
+				uci.set('wireless', ap_sec, 'wps_pushbutton', '1');
 			uci.set('wireless', ap_sec, 'ssid', vap_ssid);
 			uci.set('wireless', ap_sec, 'hidden', profile.hidden ? '1' : '0');
 			uci.set('wireless', ap_sec, 'encryption', eff_enc);
@@ -1691,12 +2157,15 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		}
 
 		/*
-		 * 4a. Controller Persistent Hidden 4-Addr Multi-AP Backhaul VAP (`zmesh_bh_ap`, S2-PRE-01):
-		 * Decouples WPA2-PSK WPS PBC & 4-address 0x893A backhaul for stock TP-Link / Xiaomi / ZTE
-		 * child routers from the primary WPA3-SAE / MLO fronthaul VAPs.
+		 * 4a. Persistent Hidden 4-Addr Multi-AP Backhaul VAP (`zmesh_bh_ap`, S2-PRE-01, E6-103):
+		 * Serves 4-address 0x893A wireless backhaul for EasyMesh / OEM child nodes and daisy-chained Agents.
+		 * WPS PBC is intentionally hosted on visible fronthaul VAPs (with multi_ap_backhaul_ssid/key)
+		 * because OpenWrt 25.12 ap.uc & hostapd disable WPS on multi_ap=1 / hidden BSSs.
 		 */
-		if (!bh_ap_created && state.role == 'controller' && !is_5gh &&
-		    profile.oem_direct_pair && r.supports_wds &&
+		const allow_bh_ap = ((state.role == 'controller' && profile.oem_direct_pair) ||
+				     (state.role == 'agent' && length(profile.bh_ssid || '') > 0 && length(profile.bh_key || '') >= 8));
+		if (!bh_ap_created && allow_bh_ap && !is_5gh &&
+		    r.supports_wds && length(bh_ap_ssid) > 0 && length(bh_ap_key) >= 8 &&
 		    r.band == profile.backhaul_band && profile.backhaul_mode != 'wired') {
 			bh_ap_created = true;
 			const bap = 'zmesh_bh_ap';
@@ -1709,20 +2178,45 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 			uci.set('wireless', bap, 'mode', 'ap');
 			uci.set('wireless', bap, 'wds', '1');
 			uci.set('wireless', bap, 'multi_ap', '1');
-			uci.set('wireless', bap, 'wps_pushbutton', '1');
-			uci.set('wireless', bap, 'wps_independent', '1');
-			uci.set('wireless', bap, 'eap_server', '1');
+			uci.set('wireless', bap, 'multi_ap_profile', '2');
 			uci.set('wireless', bap, 'hidden', '1');
 			uci.set('wireless', bap, 'ssid', bh_ap_ssid);
-			uci.set('wireless', bap, 'encryption', 'psk2+ccmp');
+			uci.set('wireless', bap, 'encryption', (profile.bh_enc == 'sae' || profile.bh_enc == 'sae-mixed') ? profile.bh_enc : 'psk2+ccmp');
 			uci.set('wireless', bap, 'key', bh_ap_key);
 		}
 
-		/* 4b. Warm-Standby 802.11s SAE or 4-Addr WDS Wireless Backhaul (at most 1 per node, R2-046, R2-049) */
+		/* 4b. Standard EasyMesh 4-Addr bSTA (`zmesh_bsta`), 802.11s SAE, or 4-Addr WDS Backhaul */
 		if (!bh_created && !is_5gh && r.band == profile.backhaul_band &&
 		    profile.backhaul_mode != 'wired' &&
-		    profile.arch_mode != 'zte_oem_1905') {
-			if (r.supports_80211s && length(profile.mesh_key) >= 8) {
+		    (profile.arch_mode != 'zte_oem_1905' || use_em_bsta)) {
+			if (use_em_bsta && r.supports_wds) {
+				bh_created = true;
+				state.active_wireless_bh_proto = 'multi_ap_bsta';
+				const m_sec = 'zmesh_bsta';
+				const has_bsta_ssid = length(profile.bsta_ssid || '') > 0;
+				const bsta_enc = profile.bsta_enc || 'psk2';
+				const has_bsta_key = (bsta_enc != 'none' && length(profile.bsta_key || '') >= 8);
+				uci.set('wireless', m_sec, 'wifi-iface');
+				uci.set('wireless', m_sec, 'zmesh_managed', '1');
+				uci.set('wireless', m_sec, 'device', r.section);
+				uci.set('wireless', m_sec, 'ifname', 'zmesh_bsta');
+				uci.set('wireless', m_sec, 'network', 'lan');
+				uci.set('wireless', m_sec, 'disabled', '0');
+				uci.set('wireless', m_sec, 'mode', 'sta');
+				uci.set('wireless', m_sec, 'wds', '1');
+				uci.set('wireless', m_sec, 'multi_ap', '1');
+				uci.set('wireless', m_sec, 'multi_ap_profile', '2');
+				uci.set('wireless', m_sec, 'wps_pushbutton', '1');
+				if (has_bsta_ssid) {
+					uci.set('wireless', m_sec, 'ssid', utf8_truncate(profile.bsta_ssid, 32));
+					uci.set('wireless', m_sec, 'encryption', has_bsta_key ? bsta_enc : 'none');
+					if (has_bsta_key) {
+						uci.set('wireless', m_sec, 'key', profile.bsta_key);
+						if (bsta_enc == 'sae' || bsta_enc == 'sae-mixed')
+							uci.set('wireless', m_sec, 'sae_pwe', '2');
+					}
+				}
+			} else if (r.supports_80211s && length(profile.mesh_key) >= 8) {
 				bh_created = true;
 				state.active_wireless_bh_proto = '80211s';
 				const m_sec = 'zmesh_bh';
@@ -1792,12 +2286,14 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 function persist_agent_profile_uci(uci, prof) {
 	for (let k in [ 'arch_mode', 'ssid', 'key', 'encryption', 'ssid_5g', 'key_5g', 'encryption_5g',
 			'ssid_5gh', 'key_5gh', 'encryption_5gh',
-			'hidden', 'smart_connect', 'essid_suffix', 'mlo_enable', 'wifi5_compat', 'led_enabled',
+			'hidden', 'smart_connect', 'essid_suffix', 'mlo_enable', 'wifi5_compat',
 			'iot_enabled', 'iot_ssid', 'iot_key', 'beacon_interval',
 			'guest_enabled', 'guest_ssid', 'guest_key', 'guest_duration_hours', 'ieee80211r',
 			'mobility_domain', 'ft_over_ds', 'ieee80211k', 'ieee80211v',
 			'band_steer', 'roam_rssi_2g', 'roam_rssi_5g', 'roam_force',
-			'backhaul_mode', 'backhaul_channel', 'mesh_id', 'mesh_key',
+			'backhaul_mode', 'backhaul_channel', 'bh_ssid', 'bh_key', 'bh_enc',
+			'bsta_ssid', 'bsta_key', 'bsta_enc', 'primary_vid', 'guest_vid',
+			'mesh_id', 'mesh_key',
 			'mesh_rssi_threshold', 'woe_offload', 'acl_mode' ]) {
 		if (prof[k] != null) {
 			const v = (type(prof[k]) == 'boolean') ? (prof[k] ? '1' : '0') : ('' + prof[k]);
@@ -2067,6 +2563,8 @@ function detect_controller_wired_port() {
 }
 
 function resolve_wireless_bh_ifname() {
+	if (access('/sys/class/net/zmesh_bsta'))
+		return 'zmesh_bsta';
 	const cand = state.hal.backhaul_ifname || 'mesh0';
 	if (access(`/sys/class/net/${cand}`))
 		return cand;
@@ -2580,6 +3078,97 @@ function collect_local_wireless_telemetry() {
 	state.local_clients = cur_local;
 	state.local_client_vap = cur_vap;
 	state.bh_ap_stas = cur_bh_stas;
+
+	/* E6-106: Push real Radio RUIDs, BSSIDs, STAs & bSTA MAC into C11 1905 engine (0x0003/0x8002/0x800C + auto 0x0001 TLV 0x92) */
+	const l_radios = [];
+	const l_bsss = [];
+	const l_stas = [];
+	const radio_seen = {};
+	const derive_opcls = (b_id, ch, bw) => {
+		if (b_id == 0) return (bw >= 40) ? 83 : 81;
+		if (b_id == 2) return (bw >= 160) ? 134 : ((bw >= 80) ? 133 : ((bw >= 40) ? 132 : 131));
+		if (bw >= 160) return 129;
+		if (bw >= 80) return 128;
+		return (ch >= 149) ? 125 : 115;
+	};
+	for (let name in objs) {
+		if (index(name, 'hostapd.') != 0)
+			continue;
+		const ifn = substr(name, 8);
+		const is_bh = (ifn == 'zmesh_bh_ap');
+		const vi = detect_hostapd_vap_info(name, ifn);
+		if (!is_valid_mac_colon(vi.bssid))
+			continue;
+		const b_id = (vi.band == '2.4G') ? 0 : ((vi.band == '6G') ? 2 : 1);
+		const phy_raw = trim(readfile(`/sys/class/net/${ifn}/phy80211/macaddress`) || '');
+		const ruid = is_valid_mac_colon(lc(phy_raw)) ? lc(phy_raw) : vi.bssid;
+		if (!radio_seen[ruid] && length(l_radios) < 4) {
+			radio_seen[ruid] = true;
+			push(l_radios, {
+				ruid: ruid,
+				band: b_id,
+				channel: +(vi.channel || (b_id == 0 ? 6 : 36)),
+				opclass: derive_opcls(b_id, +(vi.channel || 36), +(vi.bw_mhz || 80)),
+				txpower: 23,
+				wifi_gen: (state.hal?.name == 'ath12k') ? 7 : 6,
+				chan_util_pct: 12,
+				bw_mhz: +(vi.bw_mhz || (b_id == 0 ? 40 : 80))
+			});
+		}
+		if (length(l_bsss) < 8) {
+			push(l_bsss, {
+				bssid: vi.bssid,
+				ruid: ruid,
+				band: b_id,
+				is_backhaul: is_bh,
+				chan_util_pct: 12,
+				ssid: vi.ssid || ''
+			});
+		}
+	}
+	for (let c in clients) {
+		if (c.conn_type != 'wifi' || !is_valid_mac_colon(c.mac) || !is_valid_mac_colon(c.bssid))
+			continue;
+		if (length(l_stas) >= 32)
+			break;
+		const kvf = (c.kv_11k ? 0x01 : 0) | (c.kv_11v ? 0x02 : 0) | (state.cfg.ieee80211r ? 0x04 : 0);
+		push(l_stas, {
+			mac: c.mac,
+			bssid: c.bssid,
+			age_sec: +(c.online_sec || 1),
+			rssi: +(c.signal ?? -62),
+			tx_mbps: +(c.tx_mbps || 144),
+			rx_mbps: +(c.rx_mbps || 144),
+			wifi_gen: +(c.wifi_gen || 6),
+			kv_flags: kvf
+		});
+	}
+	let bmac = '';
+	let bband = (state.cfg.backhaul_band == '2g') ? 0 : 1;
+	for (let bdev in [ 'zmesh_bsta', 'apclii0', 'apcli0' ]) {
+		if (access(`/sys/class/net/${bdev}/address`)) {
+			const cand_m = lc(trim(readfile(`/sys/class/net/${bdev}/address`) || ''));
+			if (is_valid_mac_colon(cand_m)) {
+				bmac = cand_m;
+				break;
+			}
+		}
+	}
+	state.bsta_mac = bmac;
+	state.bsta_band = bband;
+	state.local_1905_radios = l_radios;
+	state.local_1905_bsss = l_bsss;
+	state.local_1905_stas = l_stas;
+	if (state.cfg.enabled && state.net_configured) {
+		bus_call('zte.mesh.net', 'configure', {
+			bsta_mac: bmac,
+			bsta_band: bband,
+			uplink_speed_mbps: +(state.wired_bh_speed || 1000),
+			local_radios: l_radios,
+			local_bsss: l_bsss,
+			local_stas: l_stas
+		});
+	}
 	return { clients: clients, rrm_own: rrm_own };
 }
 
@@ -2647,7 +3236,8 @@ function build_self_report() {
 			radio_cfg: (state.role != 'master'),
 			ports: length(local_ports) > 0,
 			steer: (state.role != 'master'),
-			kick: true
+			kick: true,
+			firmware_upgrade: true
 		},
 		tx_status: state.tx_status,
 		cfg_ver: state.acked_cfg_ver,
@@ -2679,6 +3269,23 @@ function aggregate_cluster_rrm(self_rep) {
 	return list;
 }
 
+function htmode_to_tp_bw(ht) {
+	const s = trim('' + (ht || ''));
+	if (!length(s))
+		return -1;
+	if (lc(s) == 'auto')
+		return 0;
+	if (match(s, /20$/))
+		return 1;
+	if (match(s, /40$/))
+		return 2;
+	if (match(s, /80$/))
+		return 3;
+	if (match(s, /160$/))
+		return 5;
+	return -1;
+}
+
 /* Push Policy, Channel/TxPower, MAC ACL & MLO to 1905 nodes */
 function sync_i1905_child_overrides(force, only_nid) {
 	if (state.role != 'controller' && state.role != 'master')
@@ -2705,9 +3312,9 @@ function sync_i1905_child_overrides(force, only_nid) {
 			continue;
 
 		const ov = state.cfg.overrides[nid] || {};
-		const sig = sprintf('%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|%s|%J',
-			ov.band_2g_channel || '', ov.band_2g_txpower || '', ov.band_2g_power_level || '',
-			ov.band_5g_channel || '', ov.band_5g_txpower || '', ov.band_5g_power_level || '',
+		const sig = sprintf('%s|%s|%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d|%s|%J',
+			ov.band_2g_channel || '', ov.band_2g_htmode || '', ov.band_2g_txpower || '', ov.band_2g_power_level || '',
+			ov.band_5g_channel || '', ov.band_5g_htmode || '', ov.band_5g_txpower || '', ov.band_5g_power_level || '',
 			state.cfg.mlo_enable ? 1 : 0,
 			state.cfg.ieee80211k ? 1 : 0, state.cfg.ieee80211v ? 1 : 0,
 			state.cfg.band_steer ? 1 : 0,
@@ -2729,9 +3336,12 @@ function sync_i1905_child_overrides(force, only_nid) {
 
 		if (!state.i1905_prev_pwr_ov[nid])
 			state.i1905_prev_pwr_ov[nid] = {};
+		if (!state.i1905_prev_radio_ov[nid])
+			state.i1905_prev_radio_ov[nid] = {};
 		for (let b_info in [ { idx: 0, k: 'band_2g' }, { idx: 1, k: 'band_5g' } ]) {
 			const ch_raw = '' + (ov[`${b_info.k}_channel`] || '');
 			const ch = (ch_raw != '' && ch_raw != 'auto') ? +ch_raw : 0;
+			const ht_raw = trim('' + (ov[`${b_info.k}_htmode`] || ''));
 			const pwr_num = +(ov[`${b_info.k}_txpower`] || 0);
 			const pl = lc(trim('' + (ov[`${b_info.k}_power_level`] || '')));
 			const had_prev_pwr = !!state.i1905_prev_pwr_ov[nid][b_info.k];
@@ -2757,6 +3367,35 @@ function sync_i1905_child_overrides(force, only_nid) {
 						txpower: 0
 					});
 					delete state.i1905_prev_pwr_ov[nid][b_info.k];
+				}
+				const prev_r = state.i1905_prev_radio_ov[nid][b_info.k] || {};
+				let tp_ch = -1;
+				if (ch_raw == 'auto')
+					tp_ch = 0;
+				else if (ch > 0)
+					tp_ch = ch;
+				else if (prev_r.ch)
+					tp_ch = 0;
+				let tp_bw = htmode_to_tp_bw(ht_raw);
+				if (tp_bw < 0 && prev_r.bw)
+					tp_bw = 0;
+				if (tp_ch >= 0 || tp_bw >= 0) {
+					bus_call('zte.mesh.net', 'i1905_action', {
+						cmd: 'tp_radio_cfg',
+						dst_mac: p.al_mac,
+						band: b_info.idx,
+						channel: tp_ch,
+						bandwidth: tp_bw
+					});
+					const next_r = {};
+					if (ch > 0)
+						next_r.ch = true;
+					if (length(ht_raw) > 0 && lc(ht_raw) != 'auto')
+						next_r.bw = true;
+					if (next_r.ch || next_r.bw)
+						state.i1905_prev_radio_ov[nid][b_info.k] = next_r;
+					else
+						delete state.i1905_prev_radio_ov[nid][b_info.k];
 				}
 				if (ch > 0) {
 					bus_call('zte.mesh.net', 'i1905_action', {
@@ -3500,8 +4139,11 @@ function assemble_topology_snapshot() {
 			radio_cfg: true,
 			ports: length(peer.ports) > 0,
 			steer: true,
-			kick: true
+			kick: true,
+			firmware_upgrade: (peer.online !== false && length(peer.ip || '') > 0)
 		};
+		if (peer.capabilities.firmware_upgrade == null)
+			peer.capabilities.firmware_upgrade = (peer.online !== false && length(peer.ip || '') > 0);
 		/* Create a working shallow copy of peer wireless + non-uplink wired clients */
 		const merged_clis = [];
 		const p_seen = {};
@@ -3977,7 +4619,8 @@ function assemble_topology_snapshot() {
 						radio_cfg: true,
 						ports: length(node_ports) > 0,
 						steer: true,
-						kick: true
+						kick: true,
+						firmware_upgrade: !!(is_tplink && is_online && length(resolved_ip) > 0)
 					},
 					wsc_stage: +(p.wsc_stage || 0),
 					tx_status: (p.wsc_provisioned || p.tp_pw_ready) ? 'synced' : (is_online ? 'discovered' : 'offline'),
@@ -3990,8 +4633,10 @@ function assemble_topology_snapshot() {
 							power_level: tp_info?.radio_power_key?.['2g'] || ov.band_2g_power_level || '',
 							txpower_label: (live_pwr['2g'] || (!p.is_tplink_ez && +(ov.band_2g_txpower || 0))) ? '' : (tp_info?.radio_power?.['2g'] || tp_power_level_label(ov.band_2g_power_level) || '自动功率'),
 							chan_util_pct: chan_util['2g'] || 0, disabled: false,
-							supported_channels: [ 'auto', '1', '6', '11' ],
-							supported_htmodes: [ 'HE40', 'HT40', 'HE20' ]
+							supported_channels: [ 'auto', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13' ],
+							supported_htmodes: p.is_tplink_ez ?
+								[ 'auto', 'HE40', 'HE20' ] :
+								[ 'HE40', 'HT40', 'HE20', 'HT20' ]
 						},
 						{
 							section: 'radio5g', driver: proto_tag, band: '5g', subband: '5g',
@@ -4001,8 +4646,12 @@ function assemble_topology_snapshot() {
 							power_level: tp_info?.radio_power_key?.['5g'] || ov.band_5g_power_level || '',
 							txpower_label: (live_pwr['5g'] || (!p.is_tplink_ez && +(ov.band_5g_txpower || 0))) ? '' : (tp_info?.radio_power?.['5g'] || tp_power_level_label(ov.band_5g_power_level) || '自动功率'),
 							chan_util_pct: chan_util['5g'] || 0, disabled: false,
-							supported_channels: [ 'auto', '36', '44', '48', '52', '149', '157' ],
-							supported_htmodes: ((live_gen['5g'] || 0) >= 7) ? [ 'EHT160', 'HE160', 'HE80' ] : [ 'HE160', 'HE80' ]
+							supported_channels: p.is_tplink_ez ?
+								[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '149', '153', '157', '161', '165' ] :
+								[ 'auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ],
+							supported_htmodes: p.is_tplink_ez ?
+								(((live_gen['5g'] || 0) >= 7) ? [ 'auto', 'EHT160', 'HE160', 'HE80', 'HE40', 'HE20' ] : [ 'auto', 'HE160', 'HE80', 'HE40', 'HE20' ]) :
+								(((live_gen['5g'] || 0) >= 7) ? [ 'EHT160', 'HE160', 'HE80', 'HE40', 'HE20' ] : [ 'HE160', 'HE80', 'HE40', 'HE20' ])
 						}
 					] : [],
 					clients: clis
@@ -4036,10 +4685,11 @@ function assemble_topology_snapshot() {
 		}
 	}
 
-	/* Synthesize enrolled generic L2 / wired AP (ext-ap) child routers (reserved vendor plugin slot) */
+	/* Synthesize offline/reconnecting enrolled nodes (ext-ap, tplink-easymesh, zte-1905, easymesh) so they never vanish across sysupgrade */
 	for (let nid, enr in (state.cfg.enrolled || {})) {
-		if (seen_ids[nid] || !(enr.proto in [ 'ext-ap', 'xiaomi-mimesh' ]))
+		if (seen_ids[nid])
 			continue;
+		const is_ext_l2 = (enr.proto in [ 'ext-ap', 'xiaomi-mimesh' ]);
 		const mac_lc = lc('' + (enr.mac || format_colon_mac(nid)));
 		const ov = state.cfg.overrides[nid] || {};
 		const lldp_m = find_lldp_match(mac_lc);
@@ -4048,30 +4698,34 @@ function assemble_topology_snapshot() {
 		const fdb_port = resolve_fdb_port_any(mac_lc);
 		const ps = resolve_wired_port_speed(mac_lc, lldp_m?.rx_ifname || '');
 		const is_wds_bh = (bh_sta != null) || (length(fdb_port) > 0 && is_wireless_bridge_port(fdb_port));
-		const is_online = (bh_sta != null) || (lldp_m != null && (lldp_m.age_sec || 0) <= 120) ||
-				  (hm?.arp_alive === true) || (length(fdb_port) > 0);
+		const is_online = is_ext_l2 ?
+				  ((bh_sta != null) || (lldp_m != null && (lldp_m.age_sec || 0) <= 120) ||
+				   (hm?.arp_alive === true) || (length(fdb_port) > 0)) : false;
 		const vnd_str = enr.vendor || l2_gen.classify_oui(mac_lc) || 'OEM';
-		const mname = lldp_m?.sys_name || enr.model || hm?.hostname || (vnd_str + ' 通用 L2 节点');
+		const mname = (is_ext_l2 ? (lldp_m?.sys_name || enr.model || hm?.hostname) : (enr.model || lldp_m?.sys_name || hm?.hostname)) ||
+			      (vnd_str + (is_ext_l2 ? ' 通用 L2 节点' : ' Mesh 节点'));
 		const lldp_spd = +(lldp_m?.speed_mbps || 0);
 		const eff_spd = lldp_spd > 0 ? lldp_spd : ps.speed;
 		const ext_radios = [];
-		const seen_eb = {};
-		for (let sb in (state.survey_bsss || [])) {
-			if (is_same_device_mac(sb?.bssid || '', mac_lc) && !seen_eb[sb.band]) {
-				seen_eb[sb.band] = true;
-				push(ext_radios, {
-					section: `radio_${sb.band}`,
-					driver: 'ext-ap',
-					band: sb.band,
-					subband: sb.band,
-					channel: sb.channel > 0 ? ('' + sb.channel) : 'auto',
-					htmode: (sb.band == '5g') ? 'HE80' : 'HE40',
-					txpower: 20,
-					disabled: false
-				});
+		if (is_ext_l2) {
+			const seen_eb = {};
+			for (let sb in (state.survey_bsss || [])) {
+				if (is_same_device_mac(sb?.bssid || '', mac_lc) && !seen_eb[sb.band]) {
+					seen_eb[sb.band] = true;
+					push(ext_radios, {
+						section: `radio_${sb.band}`,
+						driver: 'ext-ap',
+						band: sb.band,
+						subband: sb.band,
+						channel: sb.channel > 0 ? ('' + sb.channel) : 'auto',
+						htmode: (sb.band == '5g') ? 'HE80' : 'HE40',
+						txpower: 20,
+						disabled: false
+					});
+				}
 			}
 		}
-		const ext_ports = (!is_wds_bh) ? [
+		const ext_ports = (is_ext_l2 && !is_wds_bh) ? [
 			{
 				slot: 1,
 				ifname: lldp_m?.port_id || 'wan',
@@ -4083,11 +4737,12 @@ function assemble_topology_snapshot() {
 				duplex: (lldp_m?.duplex == 1) ? 'half' : (is_online ? 'full' : 'unknown')
 			}
 		] : [];
+		const eff_proto = is_ext_l2 ? 'ext-ap' : (enr.proto || (vnd_str == 'TP-Link' ? 'tplink-easymesh' : 'easymesh'));
 		const ext_node = {
 			node_id: nid,
 			al_mac: mac_lc,
 			br_mac: mac_lc,
-			proto: 'ext-ap',
+			proto: eff_proto,
 			role: 'agent',
 			online: is_online,
 			need_re_pair: false,
@@ -4098,17 +4753,17 @@ function assemble_topology_snapshot() {
 			oem_name: mname,
 			fw_ver: lldp_m?.sys_desc ? utf8_truncate(lldp_m.sys_desc, 36) : '',
 			vendor: vnd_str,
-			ip: hm?.ip || lldp_m?.ip || 'DHCP',
+			ip: hm?.ip || lldp_m?.ip || (is_ext_l2 ? 'DHCP' : '离线'),
 			rx_ifname: is_wds_bh ? 'zmesh_bh_ap' : (ps.port || 'br-lan'),
 			backhaul_port: is_wds_bh ? 'zmesh_bh_ap' : (ps.port || ''),
-			driver: 'ext-ap',
+			driver: eff_proto,
 			backhaul_type: (ps.port == 'fttr0') ? 'fttr' : (is_wds_bh ? 'wds' : 'wired'),
 			parent_node_id: state.node_id,
-			host_port_mbps: is_wds_bh ? 0 : ps.speed,
-			peer_reported_wired_mbps: lldp_spd,
-			link_rssi_dbm: is_wds_bh ? (bh_sta?.signal ?? -58) : null,
-			link_tx_mbps: is_wds_bh ? (bh_sta?.tx_mbps || 1201) : eff_spd,
-			link_rx_mbps: is_wds_bh ? (bh_sta?.rx_mbps || 1201) : eff_spd,
+			host_port_mbps: (is_online && !is_wds_bh) ? ps.speed : 0,
+			peer_reported_wired_mbps: is_online ? lldp_spd : 0,
+			link_rssi_dbm: (is_online && is_wds_bh) ? (bh_sta?.signal ?? -58) : null,
+			link_tx_mbps: is_online ? (is_wds_bh ? (bh_sta?.tx_mbps || 1201) : eff_spd) : 0,
+			link_rx_mbps: is_online ? (is_wds_bh ? (bh_sta?.rx_mbps || 1201) : eff_spd) : 0,
 			light_state: -1,
 			led_state: 'unknown',
 			ports: ext_ports,
@@ -4125,7 +4780,7 @@ function assemble_topology_snapshot() {
 			radios: ext_radios,
 			clients: []
 		};
-		if (length(ps.port) && !is_wds_bh)
+		if (is_online && length(ps.port) && !is_wds_bh)
 			port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 		push(nodes, ext_node);
 		seen_ids[nid] = true;
@@ -4412,11 +5067,89 @@ function assemble_topology_snapshot() {
 	};
 }
 
+function backup_agent_net_configs() {
+	mkdir(NET_BAK_DIR);
+	for (let f in [ 'network', 'dhcp', 'firewall', 'wireless', 'zte_mesh' ]) {
+		const src = `/etc/config/${f}`;
+		const dst = `${NET_BAK_DIR}/${f}`;
+		if (access(src) && !access(dst)) {
+			const raw = readfile(src);
+			if (raw) writefile(dst, raw);
+		}
+	}
+}
+
+function cleanup_temp_easymesh_bsta() {
+	if (!state.temp_bsta_created)
+		return;
+	state.temp_bsta_created = false;
+	const radio_sec = state.temp_bsta_radio || '';
+	const was_dis = !!state.temp_bsta_radio_was_disabled;
+	state.temp_bsta_radio = '';
+	state.temp_bsta_radio_was_disabled = false;
+	if (state.cfg.enabled && length(state.cfg.bsta_ssid || '') > 0)
+		return;
+	const uci = cursor();
+	if (uci.load('wireless') && uci.get('wireless', 'zmesh_bsta')) {
+		uci.delete('wireless', 'zmesh_bsta');
+		if (was_dis && length(radio_sec) > 0 && uci.get('wireless', radio_sec))
+			uci.set('wireless', radio_sec, 'disabled', '1');
+		uci.commit('wireless');
+		system('/sbin/wifi reload >/dev/null 2>&1 &');
+	}
+}
+
 function close_controller_pair_channels() {
 	for (let name in bus_list()) {
-		if (name == 'hostapd.zmesh_bh_ap' || index(name, 'hostapd.zmesh_ap_') == 0)
+		if (name == 'hostapd.zmesh_bh_ap' || index(name, 'hostapd.zmesh_ap_') == 0 ||
+		    index(name, 'wpa_supplicant.') == 0)
 			bus_call(name, 'wps_cancel', {});
 	}
+	cleanup_temp_easymesh_bsta();
+}
+
+function ensure_temp_easymesh_bsta_for_wps() {
+	const objs = bus_list();
+	for (let name in objs) {
+		if (index(name, 'wpa_supplicant.') == 0)
+			return true;
+	}
+	const radios = state.hal?.probe_radios ? state.hal.probe_radios() : [];
+	let target_r = null;
+	for (let r in radios) {
+		if (r.supports_wds && r.band == (state.cfg.backhaul_band || '5g') && r.subband != '5gh') {
+			target_r = r;
+			break;
+		}
+	}
+	if (!target_r) {
+		for (let r in radios) {
+			if (r.supports_wds) { target_r = r; break; }
+		}
+	}
+	if (!target_r)
+		return false;
+	const uci = cursor();
+	if (!uci.load('wireless'))
+		return false;
+	state.temp_bsta_created = true;
+	state.temp_bsta_radio = target_r.section;
+	state.temp_bsta_radio_was_disabled = (uci.get('wireless', target_r.section, 'disabled') == '1');
+	uci.set('wireless', target_r.section, 'disabled', '0');
+	uci.set('wireless', 'zmesh_bsta', 'wifi-iface');
+	uci.set('wireless', 'zmesh_bsta', 'zmesh_managed', '1');
+	uci.set('wireless', 'zmesh_bsta', 'device', target_r.section);
+	uci.set('wireless', 'zmesh_bsta', 'ifname', 'zmesh_bsta');
+	uci.set('wireless', 'zmesh_bsta', 'network', 'lan');
+	uci.set('wireless', 'zmesh_bsta', 'disabled', '0');
+	uci.set('wireless', 'zmesh_bsta', 'mode', 'sta');
+	uci.set('wireless', 'zmesh_bsta', 'wds', '1');
+	uci.set('wireless', 'zmesh_bsta', 'multi_ap', '1');
+	uci.set('wireless', 'zmesh_bsta', 'multi_ap_profile', '2');
+	uci.set('wireless', 'zmesh_bsta', 'wps_pushbutton', '1');
+	uci.commit('wireless');
+	system('/sbin/wifi reload >/dev/null 2>&1 &');
+	return true;
 }
 
 /* ---------------- ubus Methods Published on zte.mesh ---------------- */
@@ -4494,7 +5227,11 @@ function start_wps_pairing(sec, source, prefer_role) {
 	load_config();
 	state.pair_conflict_mac = '';
 	state.slave_m2_2g_ssid = '';
+	state.slave_m2_2g_key = '';
+	state.slave_m2_2g_enc = '';
 	state.slave_m2_5g_ssid = '';
+	state.slave_m2_5g_key = '';
+	state.slave_m2_5g_enc = '';
 	state.pair_progress = [];
 
 	if (pref == 'controller' || pref == 'master') {
@@ -4564,14 +5301,15 @@ function start_wps_pairing(sec, source, prefer_role) {
 
 		bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_announce' });
 		const objs = bus_list();
-		if ('hostapd.zmesh_bh_ap' in objs) {
-			bus_call('hostapd.zmesh_bh_ap', 'wps_start', {});
-		} else {
-			for (let name in objs) {
-				if (index(name, 'hostapd.zmesh_ap_') == 0)
-					bus_call(name, 'wps_start', {});
+		let started_fh = 0;
+		for (let name in objs) {
+			if (index(name, 'hostapd.zmesh_ap_') == 0) {
+				bus_call(name, 'wps_start', {});
+				started_fh++;
 			}
 		}
+		if (!started_fh && ('hostapd.zmesh_bh_ap' in objs))
+			bus_call('hostapd.zmesh_bh_ap', 'wps_start', {});
 		if (state.cfg.oem_direct_pair)
 			trigger_air_survey();
 
@@ -4579,8 +5317,35 @@ function start_wps_pairing(sec, source, prefer_role) {
 			'已开启设备配对窗口：请按下子路由机身“易展”或“Mesh / WPS”按键，或直接通过网线接入 LAN 口');
 	} else if (state.pair_mode == 'agent_onboard') {
 		bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
-		bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 1 });
-		record_pair_progress(1, 'ZWRT', state.br_mac, 'agent_search', '正在搜索上级主路由并请求配网');
+		const start_em_search = () => {
+			if (state.pair_mode != 'agent_onboard' || state.onboard_inflight ||
+			    (state.cfg.onboard_state == 'bound' && state.cfg.arch_mode == 'zwrt_hybrid'))
+				return;
+			bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 0 });
+			bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 1 });
+		};
+		if (state.cfg.arch_mode == 'zwrt_hybrid')
+			uloop.timer(2500, start_em_search);
+		else
+			start_em_search();
+		let sup_started = 0;
+		for (let name in bus_list()) {
+			if (index(name, 'wpa_supplicant.') == 0) {
+				bus_call(name, 'wps_start', { multi_ap: true });
+				sup_started++;
+			}
+		}
+		if (!sup_started && ensure_temp_easymesh_bsta_for_wps()) {
+			uloop.timer(3500, () => {
+				if (state.pair_mode != 'agent_onboard')
+					return;
+				for (let name in bus_list()) {
+					if (index(name, 'wpa_supplicant.') == 0)
+						bus_call(name, 'wps_start', { multi_ap: true });
+				}
+			});
+		}
+		record_pair_progress(1, 'EasyMesh', state.br_mac, 'agent_search', '正在通过有线 1905.1 与空中 Multi-AP WPS 搜索上级主路由');
 	} else if (state.role == 'agent') {
 		bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 0 });
 		bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 1 });
@@ -4596,17 +5361,53 @@ function start_wps_pairing(sec, source, prefer_role) {
 	};
 }
 
+let _status_cache = null;
+let _status_cache_ts = 0;
+let _identity_ts = 0;
+let _triband_cache = null;
+let _triband_ts = 0;
+let _proto_cache = null;
+let _proto_ts = 0;
+
+function invalidate_status_cache(full) {
+	_status_cache = null;
+	_status_cache_ts = 0;
+	if (full) {
+		_identity_ts = 0;
+		_triband_cache = null;
+		_triband_ts = 0;
+		_proto_cache = null;
+		_proto_ts = 0;
+	}
+}
+
 const ubus_methods = {
 	status: {
 		call: function() {
-			detect_identity();
+			const now = mono_time();
+			const pairing_active = (state.pair_until > now) || (state.diag_until > now);
+			if (!pairing_active && _status_cache && (now - _status_cache_ts) >= 0 && (now - _status_cache_ts) < 3)
+				return _status_cache;
+
+			if (!state.node_id || (now - _identity_ts) < 0 || (now - _identity_ts) >= 15) {
+				detect_identity();
+				_identity_ts = now;
+			}
 			const snap = assemble_topology_snapshot();
 			const net_st = bus_call('zte.mesh.net', 'status') || {};
-			const now = mono_time();
 			const rem = +(net_st.pair_remaining || ((state.pair_until > now) ? (state.pair_until - now) : 0));
 			const guest_rem = (state.guest_expire_mono > now) ? (state.guest_expire_mono - now) : 0;
 
-			return {
+			if (_triband_cache == null || (now - _triband_ts) < 0 || (now - _triband_ts) >= 30) {
+				_triband_cache = has_local_triband_5gh();
+				_triband_ts = now;
+			}
+			if (!_proto_cache || (now - _proto_ts) < 0 || (now - _proto_ts) >= 30) {
+				_proto_cache = proto_reg.probe_all(ubus_proxy);
+				_proto_ts = now;
+			}
+
+			const res = {
 				enabled: state.cfg.enabled,
 				arch_mode: state.cfg.arch_mode,
 				role: state.role,
@@ -4628,20 +5429,26 @@ const ubus_methods = {
 				guest_remaining_sec: guest_rem,
 				controller_ip: state.controller_ip || state.ip,
 				local_node_id: state.node_id,
-				has_triband_5gh: has_local_triband_5gh(),
+				has_triband_5gh: _triband_cache,
 				roam_stats: state.roam_stats,
 				fttr: snap.fttr_info,
 				discovered_neighbors: snap.discovered_neighbors,
 				rogue_dhcp_alerts: snap.rogue_dhcp_alerts,
-				protocols: proto_reg.probe_all(ubus_proxy),
+				protocols: _proto_cache,
 				nodes: snap.nodes
 			};
+			if (rem <= 0 && !pairing_active) {
+				_status_cache = res;
+				_status_cache_ts = now;
+			}
+			return res;
 		}
 	},
 
 	wps_press: {
 		args: { source: 'button', seconds: 120, prefer_role: 'auto' },
 		call: function(req) {
+			invalidate_status_cache(false);
 			return start_wps_pairing(
 				+(req.args?.seconds || 120),
 				req.args?.source || 'button',
@@ -4653,6 +5460,7 @@ const ubus_methods = {
 	wps_long_press: {
 		args: { source: 'button' },
 		call: function() {
+			invalidate_status_cache(true);
 			if (state.role == 'agent' && state.cfg.onboard_state == 'bound') {
 				restore_network_backup(true);
 				load_config();
@@ -4673,6 +5481,7 @@ const ubus_methods = {
 
 	stop_pair: {
 		call: function() {
+			invalidate_status_cache(false);
 			state.pair_until = 0;
 			state.pair_mode = 'idle';
 			state.pair_conflict_mac = '';
@@ -4727,6 +5536,7 @@ const ubus_methods = {
 
 	unbind: {
 		call: function() {
+			invalidate_status_cache(true);
 			restore_network_backup(true);
 			load_config();
 			set_wps_led('off');
@@ -4778,6 +5588,20 @@ const ubus_methods = {
 					record_pair_progress(3, vnd, smac, 'wsc_m2_enrolled',
 						sprintf('%s 子节点 (%s) 已完成自动配网并加入管理列表', vnd, pkt.model || smac));
 				}
+			} else if (ev == 'tp_token_resolved' && length(pkt.token_ssid || '') > 0) {
+				const rnid = sanitize_hex_mac(smac);
+				if (length(rnid) == 12) {
+					const rsec = `enr_${rnid}`;
+					const u3 = cursor();
+					if (u3.load('zte_mesh') && u3.get('zte_mesh', rsec)) {
+						if (u3.get('zte_mesh', rsec, 'token_ssid') != pkt.token_ssid) {
+							u3.set('zte_mesh', rsec, 'token_ssid', pkt.token_ssid);
+							u3.commit('zte_mesh');
+						}
+					}
+					if (state.cfg.enrolled?.[rnid])
+						state.cfg.enrolled[rnid].token_ssid = pkt.token_ssid;
+				}
 			} else if (ev == 'wsc_m1_blocked') {
 				record_pair_progress(-1, pkt.vendor || '1905', smac, 'wsc_blocked',
 					sprintf('配对窗口未开启，已忽略未授权设备 (%s) 的配网请求', smac));
@@ -4815,41 +5639,135 @@ const ubus_methods = {
 				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
 			} else if (ev == 'controller_conflict') {
 				state.pair_conflict_mac = smac;
-			} else if (ev == 'wsc_m2_applied' && state.role == 'agent' && type(pkt) == 'object') {
+			} else if (ev == 'sta_roam_join' && type(pkt) == 'object') {
+				const rmac = lc('' + (pkt.sta || ''));
+				const peer_nid = sanitize_hex_mac(smac);
+				if (is_valid_mac_colon(rmac) && length(peer_nid) == 12 && peer_nid != state.node_id) {
+					const fdb_i = read_bridge_fdb_info();
+					const pport = fdb_i.mac_to_port[lc(smac)] || req.args?.rx_ifname || '';
+					npu_roam_flush(rmac, pport, false);
+					const old_vap = state.local_client_vap[rmac];
+					if (old_vap) {
+						bus_call(old_vap, 'del_client', { addr: rmac, reason: 1, deauth: false });
+						delete state.local_clients[rmac];
+						delete state.local_client_vap[rmac];
+					}
+					state.client_owner[rmac] = { node_id: peer_nid, ifname: pkt.bssid || pport, ts: mono_time() };
+				}
+			} else if (ev == 'wsc_m2_applied' && (state.role == 'agent' || state.pair_mode == 'agent_onboard') && type(pkt) == 'object') {
 				if (state.cfg.onboard_state == 'bound' && state.cfg.arch_mode == 'zwrt_hybrid' &&
 				    length(state.cfg.controller_id || '') == 12)
 					return { ok: true };
-				if (!pkt.teardown && !pkt.is_backhaul && length(pkt.ssid || '') > 0) {
-					const uci = cursor();
-					uci.load('zte_mesh');
+				const uci = cursor();
+				uci.load('zte_mesh');
+				if (!uci.get('zte_mesh', 'global'))
+					uci.set('zte_mesh', 'global', 'mesh');
+				if (pkt.teardown) {
+					if (pkt.band == '2g' || pkt.band == '5g' || pkt.band == '6g') {
+						const nsec = `node_${sanitize_uci_sec(state.node_id)}`;
+						uci.set('zte_mesh', nsec, 'node');
+						uci.set('zte_mesh', nsec, 'node_id', state.node_id);
+						uci.set('zte_mesh', nsec, `band_${pkt.band}_disabled`, '1');
+						uci.commit('zte_mesh');
+						load_config();
+						apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id], false);
+					}
+					return { ok: true };
+				}
+				if (length(pkt.ssid || '') > 0) {
+					const ctrl_id = sanitize_hex_mac(smac);
+					const was_uncfg = (state.role != 'agent' || state.lan_proto != 'dhcp');
+					const was_pairing = (state.pair_mode == 'agent_onboard' || was_uncfg);
+					if (was_uncfg)
+						backup_agent_net_configs();
 					uci.set('zte_mesh', 'global', 'enabled', '1');
-					if (+(pkt.slot || 0) == 0) {
-						if (pkt.band == '2g')
-							state.slave_m2_2g_ssid = pkt.ssid;
-						else
-							state.slave_m2_5g_ssid = pkt.ssid;
+					uci.set('zte_mesh', 'global', 'role', 'agent');
+					uci.set('zte_mesh', 'global', 'onboard_state', 'bound');
+					if (state.cfg.arch_mode == 'zwrt_hybrid' && state.cfg.onboard_state != 'bound')
+						uci.set('zte_mesh', 'global', 'arch_mode', 'easymesh_std');
+					if (length(ctrl_id) == 12)
+						uci.set('zte_mesh', 'global', 'controller_id', ctrl_id);
 
-						if (length(state.slave_m2_2g_ssid) > 0 && length(state.slave_m2_5g_ssid) > 0 &&
-						    state.slave_m2_2g_ssid != state.slave_m2_5g_ssid) {
-							uci.set('zte_mesh', 'global', 'smart_connect', '0');
-							uci.set('zte_mesh', 'global', 'ssid', state.slave_m2_2g_ssid);
-							if (index(state.slave_m2_5g_ssid, state.slave_m2_2g_ssid) == 0) {
-								const sfx = substr(state.slave_m2_5g_ssid, length(state.slave_m2_2g_ssid));
-								if (match(sfx, /^[\x21-\x7e]{1,8}$/))
-									uci.set('zte_mesh', 'global', 'essid_suffix', sfx);
-							}
-						} else {
-							uci.set('zte_mesh', 'global', 'ssid', pkt.ssid);
+					const is_fh = (pkt.is_fronthaul !== false && (!pkt.is_backhaul || pkt.is_fronthaul === true));
+					const is_bh = (pkt.is_backhaul === true);
+					if (is_bh) {
+						uci.set('zte_mesh', 'global', 'bh_ssid', pkt.ssid);
+						uci.set('zte_mesh', 'global', 'bh_key', pkt.key || '');
+						uci.set('zte_mesh', 'global', 'bh_enc', pkt.encryption || 'psk2');
+						if (!length(state.cfg.bsta_ssid || '')) {
+							uci.set('zte_mesh', 'global', 'bsta_ssid', pkt.ssid);
+							uci.set('zte_mesh', 'global', 'bsta_key', pkt.key || '');
+							uci.set('zte_mesh', 'global', 'bsta_enc', pkt.encryption || 'psk2');
+							state.temp_bsta_created = false;
 						}
-						uci.set('zte_mesh', 'global', 'key', pkt.key || '');
-						uci.set('zte_mesh', 'global', 'encryption', pkt.encryption || 'psk2');
+					}
+					if (is_fh) {
+						const nsec = `node_${sanitize_uci_sec(state.node_id)}`;
+						if (uci.get('zte_mesh', nsec))
+							uci.delete('zte_mesh', nsec, `band_${pkt.band || '5g'}_disabled`);
+						if (+(pkt.slot || 0) == 0 || !is_bh) {
+							if (pkt.band == '2g') {
+								state.slave_m2_2g_ssid = pkt.ssid;
+								state.slave_m2_2g_key = pkt.key || '';
+								state.slave_m2_2g_enc = pkt.encryption || 'psk2';
+							} else if (pkt.band == '5g') {
+								state.slave_m2_5g_ssid = pkt.ssid;
+								state.slave_m2_5g_key = pkt.key || '';
+								state.slave_m2_5g_enc = pkt.encryption || 'psk2';
+							}
+
+							if (length(state.slave_m2_2g_ssid) > 0 && length(state.slave_m2_5g_ssid) > 0 &&
+							    state.slave_m2_2g_ssid != state.slave_m2_5g_ssid) {
+								uci.set('zte_mesh', 'global', 'smart_connect', '0');
+								uci.set('zte_mesh', 'global', 'ssid', state.slave_m2_2g_ssid);
+								uci.set('zte_mesh', 'global', 'key', state.slave_m2_2g_key || '');
+								uci.set('zte_mesh', 'global', 'encryption', state.slave_m2_2g_enc || 'psk2');
+								uci.set('zte_mesh', 'global', 'ssid_5g', state.slave_m2_5g_ssid);
+								uci.set('zte_mesh', 'global', 'key_5g', state.slave_m2_5g_key || '');
+								uci.set('zte_mesh', 'global', 'encryption_5g', state.slave_m2_5g_enc || 'psk2');
+							} else {
+								uci.set('zte_mesh', 'global', 'ssid', pkt.ssid);
+								uci.set('zte_mesh', 'global', 'key', pkt.key || '');
+								uci.set('zte_mesh', 'global', 'encryption', pkt.encryption || 'psk2');
+							}
+						}
 					}
 					uci.commit('zte_mesh');
+					if (was_uncfg) {
+						set_temp_dhcp_hold(false);
+						const nu = cursor();
+						if (nu.load('dhcp')) {
+							if (!nu.get('dhcp', 'lan'))
+								nu.set('dhcp', 'lan', 'dhcp');
+							nu.set('dhcp', 'lan', 'ignore', '1');
+							nu.set('dhcp', 'lan', 'dhcpv4', 'disabled');
+							nu.set('dhcp', 'lan', 'ra', 'disabled');
+							nu.set('dhcp', 'lan', 'dhcpv6', 'disabled');
+							nu.set('dhcp', 'lan', 'ndp', 'disabled');
+							nu.commit('dhcp');
+							system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 &');
+						}
+						if (nu.load('network') && nu.get('network', 'lan', 'proto') != 'dhcp') {
+							nu.set('network', 'lan', 'proto', 'dhcp');
+							nu.delete('network', 'lan', 'ipaddr');
+							nu.delete('network', 'lan', 'netmask');
+							nu.commit('network');
+							system('(/etc/init.d/network reload; ifup lan) >/dev/null 2>&1 &');
+						}
+					}
 					load_config();
+					if (was_pairing) {
+						state.pair_mode = 'idle';
+						state.pair_until = 0;
+						set_wps_led('solid5s');
+						record_pair_progress(3, 'EasyMesh', smac, 'wsc_m2_applied',
+							sprintf('已应用上级 EasyMesh 主路由 (%s) 下发的 %s 无线配置', smac, pkt.ssid));
+						sync_transport_config({ pair_sec: 0 });
+					}
 					apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id], false);
 				}
 			} else if (ev == 'slave_radio_cfg' && state.role == 'agent' && type(pkt) == 'object') {
-				const b = (pkt.band == '5g') ? 'band_5g' : 'band_2g';
+				const b = (pkt.band == '6g') ? 'band_6g' : ((pkt.band == '5g') ? 'band_5g' : 'band_2g');
 				const sec = `node_${sanitize_uci_sec(state.node_id)}`;
 				const uci = cursor();
 				uci.load('zte_mesh');
@@ -4862,13 +5780,111 @@ const ubus_methods = {
 				uci.commit('zte_mesh');
 				load_config();
 				apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id], false);
+				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'oper_chan_report' });
+			} else if (ev == 'slave_policy_cfg' && state.role == 'agent' && type(pkt) == 'object') {
+				const uci = cursor();
+				if (uci.load('zte_mesh')) {
+					let dirty = false;
+					if (pkt.roam_rssi_2g < -30 && pkt.roam_rssi_2g >= -95 && pkt.roam_rssi_2g != state.cfg.roam_rssi_2g) {
+						uci.set('zte_mesh', 'global', 'roam_rssi_2g', '' + pkt.roam_rssi_2g);
+						dirty = true;
+					}
+					if (pkt.roam_rssi_5g < -30 && pkt.roam_rssi_5g >= -95 && pkt.roam_rssi_5g != state.cfg.roam_rssi_5g) {
+						uci.set('zte_mesh', 'global', 'roam_rssi_5g', '' + pkt.roam_rssi_5g);
+						dirty = true;
+					}
+					if (+(pkt.primary_vid || 0) > 0 && +(pkt.primary_vid) != +(state.cfg.primary_vid || 0)) {
+						uci.set('zte_mesh', 'global', 'primary_vid', '' + (+pkt.primary_vid));
+						dirty = true;
+					}
+					if (dirty) {
+						uci.commit('zte_mesh');
+						load_config();
+					}
+				}
+			} else if (ev == 'slave_steer_req' && state.role == 'agent' && type(pkt) == 'object') {
+				const st_mac = lc('' + (pkt.sta || ''));
+				const cur_b = lc('' + (pkt.bssid || ''));
+				const tgt_b = lc('' + (pkt.target_bssid || ''));
+				let vap_obj = state.local_client_vap[st_mac] || '';
+				if (!length(vap_obj)) {
+					for (let name in bus_list()) {
+						if (index(name, 'hostapd.') != 0 || name == 'hostapd.zmesh_bh_ap')
+							continue;
+						const vi = detect_hostapd_vap_info(name, substr(name, 8));
+						if (vi.bssid == cur_b) { vap_obj = name; break; }
+					}
+				}
+				let btm_status = 1;
+				if (length(vap_obj) && is_valid_mac_colon(st_mac)) {
+					const req_args = {
+						addr: st_mac,
+						abridged: pkt.abridged !== false,
+						disassociation_imminent: !!pkt.disassoc_imminent,
+						disassociation_timer: +(pkt.disassoc_timer || (pkt.disassoc_imminent ? 100 : 0))
+					};
+					if (is_valid_mac_colon(tgt_b) && tgt_b != '00:00:00:00:00:00') {
+						const nr_hex = sprintf('%s00000000%02x%02x07',
+							sanitize_hex_mac(tgt_b),
+							+(pkt.opclass || 115) & 0xff,
+							+(pkt.channel || 36) & 0xff);
+						req_args.neighbors = [ nr_hex ];
+					}
+					const brc = bus_call(vap_obj, 'bss_transition_request', req_args);
+					btm_status = (brc != null) ? 0 : 1;
+				}
+				if (is_valid_mac_colon(cur_b) && is_valid_mac_colon(st_mac)) {
+					bus_call('zte.mesh.net', 'i1905_action', {
+						cmd: 'btm_report',
+						cur_bssid: cur_b,
+						sta_mac: st_mac,
+						status: btm_status,
+						target_bssid: is_valid_mac_colon(tgt_b) ? tgt_b : ''
+					});
+				}
+			} else if (ev == 'slave_assoc_ctrl' && state.role == 'agent' && type(pkt) == 'object') {
+				const st_mac = lc('' + (pkt.sta || ''));
+				const tgt_bss = lc('' + (pkt.bssid || ''));
+				const vsec = +(pkt.validity_sec || 30);
+				if (is_valid_mac_colon(st_mac)) {
+					/* E6-109 Counter-Proof: Short roam-mask blocks (<300s) set ban_time with deauth:false */
+					const force_deauth = (vsec >= 300);
+					for (let name in bus_list()) {
+						if (index(name, 'hostapd.') != 0 || name == 'hostapd.zmesh_bh_ap')
+							continue;
+						if (is_valid_mac_colon(tgt_bss)) {
+							const vi = detect_hostapd_vap_info(name, substr(name, 8));
+							if (vi.bssid != tgt_bss)
+								continue;
+						}
+						bus_call(name, 'del_client', {
+							addr: st_mac,
+							reason: 5,
+							deauth: force_deauth,
+							ban_time: pkt.block ? (vsec * 1000) : 0
+						});
+					}
+				}
+			} else if (ev == 'slave_bh_steer' && state.role == 'agent' && type(pkt) == 'object') {
+				const tbss = lc('' + (pkt.target_bssid || ''));
+				if (is_valid_mac_colon(tbss) && length(state.cfg.bsta_ssid || '') > 0) {
+					const uci = cursor();
+					if (uci.load('wireless') && uci.get('wireless', 'zmesh_bsta')) {
+						uci.set('wireless', 'zmesh_bsta', 'bssid', tbss);
+						uci.commit('wireless');
+						system('/sbin/wifi reload >/dev/null 2>&1 &');
+					}
+				}
 			} else if (ev == 'slave_cmd' && state.role == 'agent') {
 				if (pkt.cmd == 'reboot')
 					system('/sbin/reboot >/dev/null 2>&1 &');
-				else if (pkt.cmd == 'led_on')
-					set_panel_leds(true, true);
-				else if (pkt.cmd == 'led_off')
-					set_panel_leds(false, true);
+				else if (pkt.cmd == 'led_on') {
+					state.remote_led_muted = false;
+					set_panel_leds(true, false);
+				} else if (pkt.cmd == 'led_off') {
+					state.remote_led_muted = true;
+					set_panel_leds(false, false);
+				}
 			} else if (ev == 'port_link_change') {
 				check_backhaul_loop_guard();
 				if (state.role == 'agent' && state.cfg.enabled) {
@@ -5008,12 +6024,34 @@ const ubus_methods = {
 				const do_persist = (pkt.persist !== false);
 				if (pkt.cmd == 'reboot')
 					system('/sbin/reboot >/dev/null 2>&1 &');
-				else if (pkt.cmd == 'led_on')
-					set_panel_leds(true, do_persist);
-				else if (pkt.cmd == 'led_off')
+				else if (pkt.cmd == 'led_on') {
+					state.remote_led_muted = false;
+					if (do_persist || state.cfg.led_enabled)
+						set_panel_leds(true, do_persist);
+				} else if (pkt.cmd == 'led_off') {
+					if (!do_persist)
+						state.remote_led_muted = true;
 					set_panel_leds(false, do_persist);
-				else if (pkt.cmd == 'locate')
+				} else if (pkt.cmd == 'locate') {
 					locate_panel_leds(5);
+				} else if (pkt.cmd == 'sysupgrade') {
+					const u = trim('' + (pkt.url || ''));
+					const s256 = lc(trim('' + (pkt.sha256 || '')));
+					const keep = (pkt.keep_cfg !== false);
+					if (match(u, /^http:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:17619\/fw\/[0-9a-f]{16,64}$/) &&
+					    match(s256, /^[0-9a-f]{64}$/)) {
+						const flag = keep ? '' : '-n';
+						const sh = sprintf(
+							"(rm -f /tmp/zte_mesh_agent_fw.bin && " +
+							"(wget -q -T 60 -O /tmp/zte_mesh_agent_fw.bin '%s' || curl -fsS --max-time 60 -o /tmp/zte_mesh_agent_fw.bin '%s') && " +
+							"got=$(sha256sum /tmp/zte_mesh_agent_fw.bin | awk '{print $1}') && " +
+							"[ \"$got\" = '%s' ] && sysupgrade -T /tmp/zte_mesh_agent_fw.bin >/dev/null 2>&1 && " +
+							"sleep 2 && sysupgrade %s /tmp/zte_mesh_agent_fw.bin; " +
+							"rm -f /tmp/zte_mesh_agent_fw.bin) >/dev/null 2>&1 &",
+							u, u, s256, flag);
+						system(sh);
+					}
+				}
 			} else if (pkt.type == 'client_cmd' && (!pkt.target || pkt.target == state.node_id)) {
 				const cm = lc('' + (pkt.mac || ''));
 				if (is_valid_mac_colon(cm)) {
@@ -5097,6 +6135,7 @@ const ubus_methods = {
 	node_action: {
 		args: { target: '', cmd: '', onu_id: -1 },
 		call: function(req) {
+			invalidate_status_cache(false);
 			const t = lc('' + (req.args?.target ?? ''));
 			const cmd = '' + (req.args?.cmd ?? '');
 
@@ -5158,6 +6197,7 @@ const ubus_methods = {
 					delete state.cfg.enrolled[t];
 				delete state.i1905_radio_pushed[t];
 				delete state.i1905_prev_pwr_ov[t];
+				delete state.i1905_prev_radio_ov[t];
 				delete state.i1905_blocked_macs[t];
 				delete state.tp_json_cache[t];
 				if (state.peer_port_cache && length(old_mac))
@@ -5195,26 +6235,20 @@ const ubus_methods = {
 
 			if (cmd == 'all_leds_on' || cmd == 'all_leds_off') {
 				const en = (cmd == 'all_leds_on');
-				if (state.has_local_leds)
-					set_panel_leds(en, true);
-				else {
-					const uci = cursor();
-					if (uci.load('zte_mesh')) {
-						uci.set('zte_mesh', 'global', 'led_enabled', en ? '1' : '0');
-						uci.commit('zte_mesh');
-					}
-					state.cfg.led_enabled = en;
-				}
-				broadcast_cluster_led_state(en);
+				if (en)
+					state.remote_led_muted = false;
+				set_panel_leds(en, true);
+				broadcast_cluster_led_state(en, true, true);
 				return { ok: true };
 			}
 
 			if (t == state.node_id) {
 				if (cmd == 'locate')
 					locate_panel_leds(5);
-				else if (cmd == 'led_on')
+				else if (cmd == 'led_on') {
+					state.remote_led_muted = false;
 					set_panel_leds(true, true);
-				else if (cmd == 'led_off')
+				} else if (cmd == 'led_off')
 					set_panel_leds(false, true);
 				else if (cmd == 'reboot')
 					system('/sbin/reboot >/dev/null 2>&1 &');
@@ -5269,9 +6303,190 @@ const ubus_methods = {
 		}
 	},
 
+	upgrade_status: {
+		args: {},
+		call: function() {
+			const raw = readfile(FW_STATE_PATH);
+			if (!raw || !length(trim(raw)))
+				return { ok: true, active: false, stage: 'idle', progress: 0 };
+			let st = null;
+			try { st = json(raw); } catch (e) { st = null; }
+			if (type(st) != 'object')
+				return { ok: true, active: false, stage: 'idle', progress: 0 };
+			if (st.active && (time() - +(st.ts || 0)) > 180) {
+				st.active = false;
+				st.stage = 'error';
+				st.error = '升级任务超时未响应';
+			}
+			return { ok: true, ...st };
+		}
+	},
+
+	node_upgrade: {
+		args: { target: '', keep_cfg: true, password: '', dry_run: false },
+		call: function(req) {
+			const t = lc(replace('' + (req.args?.target ?? ''), /[^0-9a-zA-Z_-]/g, ''));
+			const keep_cfg = (req.args?.keep_cfg !== false);
+			const pwd = '' + (req.args?.password ?? '');
+			const dry_run = !!req.args?.dry_run;
+			if (!length(t) || length(t) > 48)
+				return { ok: false, error: '目标节点 ID 无效' };
+
+			/* Guard against concurrent upgrades */
+			const prev_raw = readfile(FW_STATE_PATH);
+			if (prev_raw) {
+				let prev = null;
+				try { prev = json(prev_raw); } catch (e) { prev = null; }
+				if (prev?.active && (time() - +(prev.ts || 0)) < 150)
+					return { ok: false, error: '已有节点固件升级正在进行中，请等待完成' };
+			}
+
+			let fw_size = 0;
+			if (!dry_run) {
+				const fst = stat(FW_UPLOAD_PATH);
+				if (!fst || fst.type != 'file')
+					return { ok: false, error: '未检测到已上传的固件文件，请先上传固件' };
+				fw_size = +(fst.size || 0);
+				if (fw_size < 65536 || fw_size > 100663296) {
+					unlink(FW_UPLOAD_PATH);
+					return { ok: false, error: '固件文件大小异常（需在 64 KB ~ 96 MB 之间）' };
+				}
+			}
+
+			/* Case 1: Local Master / Controller self-upgrade */
+			if (t == state.node_id) {
+				if (dry_run) {
+					return { ok: true, stage: 'done', proto: 'zwrt', message: '本机 sysupgrade 升级接口就绪（未刷写）' };
+				}
+				const p = popen('sysupgrade -T ' + FW_UPLOAD_PATH + ' 2>&1', 'r');
+				const out = p ? trim('' + (p.read('all') || '')) : '';
+				const rc = p ? p.close() : 1;
+				if (rc != 0) {
+					unlink(FW_UPLOAD_PATH);
+					return { ok: false, error: '固件校验失败: ' + (length(out) ? substr(out, 0, 180) : '非法的 OpenWrt/ZWRT 升级包') };
+				}
+				writefile(FW_STATE_PATH, sprintf('%J\n', {
+					node_id: t, proto: 'zwrt', stage: 'flashing', active: false, ok: true,
+					progress: 100, sent_bytes: fw_size, total_bytes: fw_size, wait_time: 120,
+					message: '主路由固件校验通过，即将开始写入并重启（约 120 秒），请勿断电',
+					error: '', ts: time()
+				}));
+				const flag = keep_cfg ? '' : '-n';
+				system(sprintf('(sleep 2; sysupgrade %s %s) >/dev/null 2>&1 &', flag, FW_UPLOAD_PATH));
+				return { ok: true, stage: 'flashing', wait_time: 120, message: '主路由固件校验通过，正在刷写并重启' };
+			}
+
+			/* Case 2: ZWRT Agent peer upgrade via ephemeral local HTTP pull */
+			const peer = state.peers[t];
+			if (peer) {
+				if (peer.online === false || !length(peer.ip || '') || peer.ip == '0.0.0.0') {
+					if (!dry_run) unlink(FW_UPLOAD_PATH);
+					return { ok: false, error: '目标 ZWRT 子节点离线或缺少局域网 IP' };
+				}
+				if (dry_run)
+					return { ok: true, stage: 'done', proto: 'zwrt', message: sprintf('ZWRT 子节点 %s (%s) 升级通道就绪（未刷写）', t, peer.ip) };
+				if (!access(FW_HELPER_BIN)) {
+					unlink(FW_UPLOAD_PATH);
+					return { ok: false, error: '缺少升级辅助组件 zte-mesh-upgrade' };
+				}
+				const local_ip = trim('' + (state.controller_ip || state.ip || ''));
+				if (!match(local_ip, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) {
+					unlink(FW_UPLOAD_PATH);
+					return { ok: false, error: '无法确定主路由局域网 IP，无法下发固件' };
+				}
+				const sp = popen('sha256sum ' + FW_UPLOAD_PATH + " | awk '{print $1}'", 'r');
+				const sha256 = sp ? lc(trim('' + (sp.read('all') || ''))) : '';
+				if (sp) sp.close();
+				if (!match(sha256, /^[0-9a-f]{64}$/)) {
+					unlink(FW_UPLOAD_PATH);
+					return { ok: false, error: '计算固件 SHA256 失败' };
+				}
+				const tok = substr(sha256, 0, 24) + sprintf('%08x', time() & 0xffffffff);
+				system(sprintf('%s serve %s 17619 %s %s 90 >/dev/null 2>&1 &',
+					FW_HELPER_BIN, local_ip, tok, FW_UPLOAD_PATH));
+				const url = sprintf('http://%s:17619/fw/%s', local_ip, tok);
+				const send_res = bus_call('zte.mesh.net', 'send', {
+					dst_ip: peer.ip,
+					also_l2: false,
+					payload: sprintf('%J', {
+						type: 'node_cmd', target: t, cmd: 'sysupgrade',
+						url: url, sha256: sha256, keep_cfg: keep_cfg
+					})
+				});
+				if (!send_res?.ok) {
+					return { ok: false, error: '向 ZWRT 子节点下发升级指令失败' };
+				}
+				writefile(FW_STATE_PATH, sprintf('%J\n', {
+					node_id: t, proto: 'zwrt', stage: 'flashing', active: false, ok: true,
+					progress: 100, sent_bytes: fw_size, total_bytes: fw_size, wait_time: 150,
+					message: '已通知 ZWRT 子节点拉取并校验固件，预计约 150 秒后重启上线',
+					error: '', ts: time()
+				}));
+				return { ok: true, stage: 'flashing', wait_time: 150, message: '已向 ZWRT 子节点下发升级任务' };
+			}
+
+			/* Case 3: TP-Link EasyMesh RE local HTTP/80 streaming upgrade */
+			const snap = assemble_topology_snapshot();
+			let target_node = null;
+			for (let n in (snap?.nodes || [])) {
+				if (lc('' + (n.node_id || '')) == t) {
+					target_node = n;
+					break;
+				}
+			}
+			if (!target_node) {
+				if (!dry_run) unlink(FW_UPLOAD_PATH);
+				return { ok: false, error: '未找到目标节点' };
+			}
+			const is_tp = (target_node.proto == 'tplink-easymesh' || target_node.vendor == 'TP-Link');
+			const target_ip = trim('' + (target_node.ip || ''));
+			if (!is_tp) {
+				if (!dry_run) unlink(FW_UPLOAD_PATH);
+				return { ok: false, error: '该节点协议暂不支持统一固件升级' };
+			}
+			if (!match(target_ip, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) {
+				if (!dry_run) unlink(FW_UPLOAD_PATH);
+				return { ok: false, error: '未解析到 TP-Link 节点的局域网 IP 地址，请确认节点在线' };
+			}
+			if (!access(FW_HELPER_BIN)) {
+				if (!dry_run) unlink(FW_UPLOAD_PATH);
+				return { ok: false, error: '缺少升级辅助组件 zte-mesh-upgrade' };
+			}
+
+			let pass_arg = '';
+			unlink(FW_PASS_TMP);
+			if (length(pwd) > 0) {
+				writefile(FW_PASS_TMP, pwd);
+				chmod(FW_PASS_TMP, 0600);
+				pass_arg = ' ' + FW_PASS_TMP;
+			}
+
+			if (dry_run) {
+				const rc = system(sprintf('%s tp-check %s %s %s%s >/dev/null 2>&1',
+					FW_HELPER_BIN, t, target_ip, FW_STATE_PATH, pass_arg));
+				const st_raw = readfile(FW_STATE_PATH);
+				let st = null;
+				try { st = st_raw ? json(st_raw) : null; } catch (e) { st = null; }
+				return (rc == 0 && st?.ok) ?
+					{ ok: true, ...st } :
+					{ ok: false, error: st?.error || 'TP-Link 节点升级通道探针失败', ...(st || {}) };
+			}
+
+			writefile(FW_STATE_PATH, sprintf('%J\n', {
+				node_id: t, proto: 'tplink-easymesh', stage: 'auth', active: true, ok: false,
+				progress: 2, sent_bytes: 0, total_bytes: fw_size, wait_time: 0,
+				message: '正在启动 TP-Link 节点固件推送任务...', error: '', ts: time()
+			}));
+			system(sprintf('%s tp %s %s %s %s%s >/dev/null 2>&1 &',
+				FW_HELPER_BIN, t, target_ip, FW_UPLOAD_PATH, FW_STATE_PATH, pass_arg));
+			return { ok: true, active: true, stage: 'auth', message: '已开始向 TP-Link 节点推送固件' };
+		}
+	},
+
 	client_action: {
 		args: { mac: '', action: '', node_id: '', cur_bssid: '', target_bssid: '', target_node_id: '', channel: 0, ban_sec: 60, alias: '' },
 		call: function(req) {
+			invalidate_status_cache(false);
 			const cm = lc(trim('' + (req.args?.mac ?? '')));
 			const act = '' + (req.args?.action ?? '');
 			if (!is_valid_mac_colon(cm))
@@ -5477,6 +6692,7 @@ const ubus_methods = {
 	open_pair_window: {
 		args: { seconds: 120 },
 		call: function(req) {
+			invalidate_status_cache(false);
 			return start_wps_pairing(+(req.args?.seconds || 120), 'luci');
 		}
 	},
@@ -5484,7 +6700,9 @@ const ubus_methods = {
 	reload: {
 		args: { meta_only: false, radio_only: false, node_id: '' },
 		call: function(req) {
+			invalidate_status_cache(true);
 			detect_identity();
+			_identity_ts = mono_time();
 			load_config();
 			if (req?.args?.meta_only)
 				return { ok: true };
@@ -5525,16 +6743,90 @@ recover_pending_rollback();
 load_config();
 if (state.cfg.enabled && (state.role == 'controller' || state.role == 'master'))
 	ensure_controller_lan_dhcp();
-if (_ubus_conn)
+if (_ubus_conn) {
 	_ubus_conn.publish('zte.mesh', ubus_methods);
+	_ubus_conn.listener('wps_credentials', (ev, msg) => {
+		if (type(msg) != 'object' || !length(msg.ssid || ''))
+			return;
+		if (state.role == 'controller' || state.role == 'master')
+			return;
+		if (state.pair_mode != 'agent_onboard')
+			return;
+		if (length(msg.ifname || '') > 0 && msg.ifname != 'zmesh_bsta')
+			return;
+		backup_agent_net_configs();
+		const enc_raw = lc('' + (msg.encryption || 'psk2'));
+		const enc = (index(enc_raw, 'sae') >= 0) ? 'sae-mixed' : ((enc_raw == 'none') ? 'none' : 'psk2');
+		const uci = cursor();
+		uci.load('zte_mesh');
+		if (!uci.get('zte_mesh', 'global'))
+			uci.set('zte_mesh', 'global', 'mesh');
+		uci.set('zte_mesh', 'global', 'enabled', '1');
+		uci.set('zte_mesh', 'global', 'role', 'agent');
+		if (state.cfg.onboard_state != 'bound')
+			uci.set('zte_mesh', 'global', 'onboard_state', 'pairing');
+		uci.set('zte_mesh', 'global', 'bsta_ssid', '' + msg.ssid);
+		uci.set('zte_mesh', 'global', 'bsta_key', '' + (msg.key || ''));
+		uci.set('zte_mesh', 'global', 'bsta_enc', enc);
+		uci.commit('zte_mesh');
+		state.temp_bsta_created = false;
+
+		set_temp_dhcp_hold(false);
+		const nu = cursor();
+		if (nu.load('dhcp')) {
+			if (!nu.get('dhcp', 'lan'))
+				nu.set('dhcp', 'lan', 'dhcp');
+			nu.set('dhcp', 'lan', 'ignore', '1');
+			nu.set('dhcp', 'lan', 'dhcpv4', 'disabled');
+			nu.set('dhcp', 'lan', 'ra', 'disabled');
+			nu.set('dhcp', 'lan', 'dhcpv6', 'disabled');
+			nu.set('dhcp', 'lan', 'ndp', 'disabled');
+			nu.commit('dhcp');
+			system('/etc/init.d/dnsmasq reload >/dev/null 2>&1 &');
+		}
+		if (nu.load('network') && nu.get('network', 'lan', 'proto') != 'dhcp') {
+			nu.set('network', 'lan', 'proto', 'dhcp');
+			nu.delete('network', 'lan', 'ipaddr');
+			nu.delete('network', 'lan', 'netmask');
+			nu.commit('network');
+			system('(/etc/init.d/network reload; ifup lan) >/dev/null 2>&1 &');
+		}
+
+		load_config();
+		apply_local_wireless(state.cfg, state.cfg.overrides[state.node_id], false);
+		record_pair_progress(2, 'EasyMesh', state.br_mac, 'wps_bsta_creds',
+			sprintf('已通过空中 Multi-AP WPS 获取回程凭据 (%s)，正在建立 4 地址无线回程并同步配置', msg.ssid));
+		uloop.timer(4500, () => {
+			if (state.onboard_inflight ||
+			    (state.cfg.onboard_state == 'bound' && state.cfg.arch_mode == 'zwrt_hybrid'))
+				return;
+			sync_transport_config({ pair_sec: 90, rebind: true });
+			const run_em_search = () => {
+				if (state.onboard_inflight ||
+				    (state.cfg.onboard_state == 'bound' && state.cfg.arch_mode == 'zwrt_hybrid'))
+					return;
+				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 0 });
+				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'slave_search', band: 1 });
+			};
+			if (state.cfg.arch_mode == 'zwrt_hybrid') {
+				bus_call('zte.mesh.net', 'i1905_action', { cmd: 'l2_onboard_req' });
+				uloop.timer(2500, run_em_search);
+			} else {
+				run_em_search();
+			}
+		});
+	});
+}
 
 function periodic_tick() {
 	const now = mono_time();
 	const prev_ip = state.ip;
+	const prev_br_mac = state.br_mac;
 	detect_identity();
-	if (state.ip != prev_ip && state.ip != '0.0.0.0') {
+	if ((state.ip != prev_ip && state.ip != '0.0.0.0') ||
+	    (state.br_mac != prev_br_mac && is_valid_mac_colon(state.br_mac))) {
 		sync_transport_config({ rebind: true });
-		if (state.role == 'agent' && state.lan_proto == 'dhcp')
+		if (state.role == 'agent' && state.lan_proto == 'dhcp' && state.ip != prev_ip)
 			system('/etc/init.d/dropbear reload >/dev/null 2>&1 &');
 	}
 

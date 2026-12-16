@@ -60,7 +60,8 @@ int cmd_status_json(void)
 	struct zc_oaf_db_info dbi;
 	(void)zc_oaf_inspect_db(ZTE_OAF_DB_DEFAULT_PATH, &dbi);
 	memcpy(weights, g_default_weights, sizeof(weights));
-	if (zc_uci_load(SQM_UCI_PATH, &uci_doc) == 0) {
+	bool have_uci = (zc_uci_load(SQM_UCI_PATH, &uci_doc) == 0);
+	if (have_uci) {
 		const struct zc_uci_sec *wan_sec = zc_uci_find_named(&uci_doc, "wan", "wan");
 		if (wan_sec) {
 			(void)parse_weights_str(zc_uci_get(wan_sec, "wan_weights", NULL), weights);
@@ -70,7 +71,6 @@ int cmd_status_json(void)
 			uci_ds_bt_pct = zc_uci_get_u32(wan_sec, "ds_bt_percent", 65U);
 			uci_ds_bulk_pct = zc_uci_get_u32(wan_sec, "ds_bulk_percent", 85U);
 		}
-		zc_uci_free(&uci_doc);
 	}
 	sqm_ensure_oaf_icons_ready(en_oaf_db, &dbi);
 	memcpy(uci_weights, weights, sizeof(uci_weights));
@@ -122,8 +122,6 @@ int cmd_status_json(void)
 	}
 
 	uint32_t custom_lines = count_custom_oaf_lines(ZTE_CUSTOM_OAF_DEFAULT_PATH);
-	struct rule_hit rhits[64];
-	size_t n_rhits = collect_nft_rule_hits(rhits, 64);
 
 	bool ar_run = false, ar_seddr = false;
 	char ar_state[32] = "idle";
@@ -361,7 +359,7 @@ int cmd_status_json(void)
 				     snap->out_flow_caps : fcap_cap;
 		append_flow_caps_json(&jb, &app_cat, fcaps, out_fcaps);
 		zc_buf_puts(&jb, ",\"app_limits\":");
-		append_app_limits_json(&jb, &app_cat, NULL, fcaps, out_fcaps);
+		append_app_limits_json(&jb, &app_cat, have_uci ? &uci_doc : NULL, fcaps, out_fcaps);
 	}
 	zc_buf_puts(&jb, ",\"host_limits\":");
 	append_host_limits_json(&jb, cl_resp);
@@ -389,21 +387,13 @@ int cmd_status_json(void)
 			      (unsigned int)q_val,
 			      (unsigned int)hits[i].hits);
 	}
-	zc_buf_puts(&jb, "],\"rule_hits\":[");
-	for (size_t i = 0; i < n_rhits; i++) {
-		if (i > 0)
-			zc_buf_puts(&jb, ",");
-		zc_buf_puts(&jb, "{\"name\":");
-		zc_buf_json_str(&jb, rhits[i].name);
-		zc_buf_printf(&jb, ",\"pkts\":%llu,\"bytes\":%llu}",
-			      (unsigned long long)rhits[i].pkts,
-			      (unsigned long long)rhits[i].bytes);
-	}
-	zc_buf_puts(&jb, "]}\n");
+	zc_buf_puts(&jb, "],\"rule_hits\":[]}\n");
 
 	if (!jb.oom && jb.data)
 		fputs(jb.data, stdout);
 
+	if (have_uci)
+		zc_uci_free(&uci_doc);
 	zc_oaf_catalog_free(&app_cat);
 	zc_buf_free(&jb);
 	free(qst); free(snap); free(cl_resp); free(wls);

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
 
-import { access, open, readfile } from 'fs';
+import { access, open, readfile, stat } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
 
 let _ubus = null;
 let _wpad_caps_cache = null;
-let _wpad_caps_ts = 0;
+let _wpad_caps_key = null;
 
 function bus() {
 	if (!_ubus)
@@ -95,10 +95,11 @@ function normalize_unicast_mac(mac) {
 }
 
 function probe_wpad_caps() {
-	const now = mono_time();
-	if (_wpad_caps_cache && (now - _wpad_caps_ts) >= 0 && (now - _wpad_caps_ts) < 60)
+	const st = stat('/usr/sbin/hostapd');
+	const key = st ? `${st.mtime}:${st.size}` : 'absent';
+	if (_wpad_caps_cache && _wpad_caps_key == key)
 		return _wpad_caps_cache;
-	if (!access('/usr/sbin/hostapd')) {
+	if (!st) {
 		_wpad_caps_cache = { present: false, mesh: false, sae: false, ft_11r: false };
 	} else {
 		_wpad_caps_cache = {
@@ -108,7 +109,7 @@ function probe_wpad_caps() {
 			ft_11r: system('/usr/sbin/hostapd -v11r >/dev/null 2>&1') == 0
 		};
 	}
-	_wpad_caps_ts = now;
+	_wpad_caps_key = key;
 	return _wpad_caps_cache;
 }
 
@@ -654,7 +655,7 @@ const methods = {
 						uci.delete('zte_mesh', sec, `${k}_channel`);
 
 					const ht = trim('' + (p[`${k}_htmode`] ?? ''));
-					if (length(ht) > 0 && match(ht, /^(HT|VHT|HE|EHT)(20|40|80|160|320)$/))
+					if (length(ht) > 0 && match(ht, /^(auto|(HT|VHT|HE|EHT)(20|40|80|160|320))$/))
 						uci.set('zte_mesh', sec, `${k}_htmode`, ht);
 					else
 						uci.delete('zte_mesh', sec, `${k}_htmode`);
@@ -745,8 +746,8 @@ const methods = {
 				return { ok: false, error: '802.11s 节点接入最低 RSSI 必须在 -95..-40 dBm 负数区间内' };
 
 			const bh_ch = '' + (p.backhaul_channel || '36');
-			if (!(bh_ch in [ '36', '40', '44', '48', '149', '153', '157', '161' ]))
-				return { ok: false, error: '无线回程信道需选择合法的 5G 非 DFS 信道 (36..48 / 149..161)' };
+			if (!(bh_ch in [ '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '132', '136', '140', '144', '149', '153', '157', '161', '165' ]))
+				return { ok: false, error: '无线回程信道需选择合法的 5G 信道 (36..64 / 100..144 / 149..165)' };
 
 			const mkey = '' + (p.mesh_key ?? '');
 			if (length(mkey) > 0 && (length(mkey) < 8 || length(mkey) > 63))
@@ -939,6 +940,29 @@ const methods = {
 				ban_sec: +(p.ban_sec || 60),
 				alias: clean_text(p.alias, 48)
 			}) || { ok: false, error: 'zte-meshd 服务未就绪' };
+		}
+	},
+
+	upgrade_status: {
+		args: {},
+		call: function() {
+			return bus_call('zte.mesh', 'upgrade_status') || { ok: true, active: false, stage: 'idle', progress: 0 };
+		}
+	},
+
+	node_upgrade: {
+		args: { payload: {} },
+		call: function(req) {
+			const p = req.args?.payload || {};
+			const nid = lc(replace('' + (p.node_id || p.target || ''), /[^0-9a-zA-Z_-]/g, ''));
+			if (!length(nid) || length(nid) > 48)
+				return { ok: false, error: '目标节点 ID 无效' };
+			return bus_call('zte.mesh', 'node_upgrade', {
+				target: nid,
+				keep_cfg: (p.keep_cfg !== false),
+				password: '' + (p.password ?? ''),
+				dry_run: !!p.dry_run
+			}) || { ok: false, error: 'zte-meshd 升级服务未就绪' };
 		}
 	}
 };

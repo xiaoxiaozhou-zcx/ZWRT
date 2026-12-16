@@ -13,7 +13,7 @@ ZTE_SR1010_COMMON_PACKAGES := \
 	luci-base luci-mod-admin-full luci-app-firewall luci-theme-bootstrap luci-theme-design \
 	luci-proto-ipv6 luci-proto-ppp ppp ppp-mod-pppoe \
 	odhcp6c odhcpd-ipv6only \
-	uhttpd uhttpd-mod-ubus openssh-sftp-server \
+	uhttpd uhttpd-mod-ubus uhttpd-mod-ucode openssh-sftp-server \
 	e2fsprogs f2fsck mkf2fs losetup automount
 
 define Device/zte_zxslc-sr1010

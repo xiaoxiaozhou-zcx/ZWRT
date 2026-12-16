@@ -113,10 +113,13 @@ function renderOverviewSection(st, refreshFn) {
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
 			if (!uci.get('lumen', 'config'))
 				uci.add('lumen', 'main', 'config');
-			return api.status().catch(function() { return {}; });
+			return res[1];
 		});
 	},
 
@@ -126,22 +129,56 @@ return view.extend({
 		var logPreEl = null;
 		var autoLogRefresh = false;
 		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
+		var logsLoaded = false;
+		var logsLoading = false;
 
-		var refreshStatus = function() {
+		var loadLogsOnce = function(force) {
+			if (logsLoading || (!force && logsLoaded) || !logPreEl) return;
+			logsLoading = true;
+			api.logs(150).then(function(r) {
+				logsLoaded = true;
+				if (logPreEl) logPreEl.textContent = (r && r.logs) || _('暂无日志');
+			}).catch(function() {}).finally(function() {
+				logsLoading = false;
+			});
+		};
+
+		var refreshStatus = function(force) {
 			return api.status().then(function(st) {
 				if (st) {
+					var sig = api.statusSignature(st);
 					latestSt = st;
-					dom.content(statusHost, renderOverviewSection(st, refreshStatus));
+					if (force || sig !== lastSig) {
+						lastSig = sig;
+						dom.content(statusHost, renderOverviewSection(st, function() { return refreshStatus(true); }));
+					}
 				}
 			}).catch(function() {});
 		};
 
-		dom.content(statusHost, renderOverviewSection(latestSt, refreshStatus));
+		dom.content(statusHost, renderOverviewSection(latestSt, function() { return refreshStatus(true); }));
+
+		var onVisChange = function() {
+			if (!document.body.contains(statusHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshStatus(false).finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
 
 		poll.add(function() {
-			if (pollBusy) return;
+			if (!document.body.contains(statusHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
 			pollBusy = true;
-			var jobs = [ refreshStatus() ];
+			var jobs = [ refreshStatus(false) ];
 			if (autoLogRefresh && logPreEl && logPreEl.offsetParent !== null) {
 				jobs.push(api.logs(180).then(function(r) {
 					if (r && r.logs != null)
@@ -267,9 +304,12 @@ return view.extend({
 
 		return m.render().then(function(formEl) {
 			api.bindAcmeRenewalLinkage(formEl, 'config');
-			api.logs(150).then(function(r) {
-				if (logPreEl) logPreEl.textContent = (r && r.logs) || _('暂无日志');
-			}).catch(function() {});
+			var logsPane = formEl.querySelector('div[data-tab="logs"]');
+			if (logsPane) {
+				logsPane.addEventListener('cbi-tab-active', function() { loadLogsOnce(false); });
+				if (logsPane.getAttribute('data-tab-active') === 'true')
+					loadLogsOnce(false);
+			}
 			return E('div', {}, [ statusHost, formEl ]);
 		});
 	}

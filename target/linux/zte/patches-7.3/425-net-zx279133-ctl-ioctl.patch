@@ -2164,7 +2164,7 @@
  	struct zx279133_eth *eth;
  	struct device *dev;
  	const struct zte_nppt_client_ops *ops;
-@@ -3192,6 +3196,456 @@
+@@ -3190,6 +3194,456 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
  
@@ -2621,7 +2621,7 @@
  static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
  {
  	struct zx279133_lan_service *service = dev_get_drvdata(dev);
-@@ -3348,6 +3802,7 @@
+@@ -3346,6 +3800,7 @@
  
  	/* Stop event producers before taking locks needed by the event worker. */
  	zx279133_hosts_quiesce(np->hosts);
@@ -2629,7 +2629,7 @@
  	mutex_lock(&zte_nppt_devices_lock);
  	list_del(&np->list);
  	mutex_lock(&np->access);
-@@ -3367,6 +3822,7 @@
+@@ -3365,6 +3820,7 @@
  	if (ret)
  		list_add_tail(&np->list, &zte_nppt_quarantined);
  	mutex_unlock(&zte_nppt_devices_lock);
@@ -2637,7 +2637,7 @@
  	synchronize_rcu();
  	if (!ret)
  		zte_nppt_put(np);
-@@ -3385,6 +3841,7 @@
+@@ -3383,6 +3839,7 @@
  	INIT_LIST_HEAD(&np->vlans);
  	mutex_init(&np->access);
  	init_rwsem(&np->driver_lock);
@@ -2645,7 +2645,7 @@
  	np->eth = eth;
  	np->dev = get_device(eth->dev);
  	eth->flow_offload = np;
-@@ -3655,9 +4112,24 @@
+@@ -3653,9 +4110,24 @@
  
  bool zte_nppt_sqm_enabled(struct zte_nppt *np)
  {

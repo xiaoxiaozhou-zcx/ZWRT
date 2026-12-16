@@ -65,24 +65,45 @@ function with_upload(ticket, callback) {
 	return result;
 }
 
-function count_nonempty_lines(path) {
+let line_count_cache = {};
+let nft_idle_verified_at = 0;
+
+function is_lock_free(path) {
+	let fd = open(path, 'r');
+	if (!fd) return true;
+	let ok = fd.lock('xn');
+	if (ok) fd.lock('u');
+	fd.close();
+	return ok ? true : false;
+}
+
+function count_nonempty_lines(path, st_hint) {
+	let st = st_hint || stat(path);
+	if (!st || st.type !== 'file') return 0;
+	let cached = line_count_cache[path];
+	if (cached && cached.mtime === st.mtime && cached.size === st.size)
+		return cached.count;
 	let content = readfile(path);
 	if (!content) return 0;
 	let count = 0;
 	for (let line in split(content, '\n')) {
-		let s = trim(split(line, '#')[0]);
+		let hash = index(line, '#');
+		let s = trim(hash >= 0 ? substr(line, 0, hash) : line);
 		if (s) count++;
 	}
+	line_count_cache[path] = { mtime: st.mtime, size: st.size, count: count };
 	return count;
 }
 
 function service_ip_status(vendor, uci_cursor) {
 	let base = '/etc/flowproxy/service-ips/' + vendor;
-	let cached = access(base + '.cidr', 'r');
-	let path = cached ? base + '.cidr' : '/usr/share/flowproxy/service-ips/' + vendor + '.cidr';
+	let cached_st = stat(base + '.cidr');
+	let cached = (cached_st && cached_st.type === 'file');
+	let path = cached ? (base + '.cidr') : ('/usr/share/flowproxy/service-ips/' + vendor + '.cidr');
 	let path6 = '/etc/flowproxy/service-ips/' + vendor + '6.cidr';
-	let count = count_nonempty_lines(path);
-	let count6 = access(path6, 'r') ? count_nonempty_lines(path6) : 0;
+	let st6 = stat(path6);
+	let count = count_nonempty_lines(path, cached ? cached_st : null);
+	let count6 = (st6 && st6.type === 'file') ? count_nonempty_lines(path6, st6) : 0;
 	let details = {};
 	try { details = json(readfile(base + '.json') || '{}'); } catch (e) {}
 	return {
@@ -99,7 +120,7 @@ function service_ip_status(vendor, uci_cursor) {
 function managed_list_status(section, default_path, uci_cursor) {
 	let path = uci_cursor.get(UCI_CONFIG, section, 'file_path') || default_path;
 	let st = path ? stat(path) : null;
-	let count = st ? count_nonempty_lines(path) : 0;
+	let count = st ? count_nonempty_lines(path, st) : 0;
 	let details = {};
 	try { details = json(readfile('/etc/flowproxy/list-status/' + section + '.json') || '{}'); } catch (e) {}
 	let last_success = details.last_success || (st && st.mtime ? st.mtime : 0);
@@ -158,13 +179,12 @@ function read_npu_telemetry(uci_cursor) {
 	}
 
 	try {
-		let fw_cursor = cursor();
-		fw_cursor.foreach('firewall', 'defaults', function(s) {
+		uci_cursor.foreach('firewall', 'defaults', function(s) {
 			if (s.flow_offloading == '1' && s.flow_offloading_hw == '1')
 				npu.fw4_hw_offload = 1;
 			return false;
 		});
-		if (fw_cursor.get('prism', 'config', 'enabled') == '1')
+		if (uci_cursor.get('prism', 'config', 'enabled') == '1')
 			npu.prism_enabled = 1;
 	} catch (e) {}
 
@@ -183,7 +203,7 @@ function count_nft_set_elements(set_name, is_v6) {
 				if (index(line, 'elements = {') >= 0) in_elems = true;
 				if (in_elems) {
 					for (let tok in split(line, /[ \t,{}\n]+/)) {
-						if (!is_v6 && match(tok, /^\d+\.\d+\.\d+\.\d+$/)) cnt++;
+						if (!is_v6 && match(tok, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) cnt++;
 						else if (is_v6 && index(tok, ':') >= 0 && match(tok, /^[0-9a-fA-F:]+$/)) cnt++;
 					}
 					if (index(line, '}') >= 0) break;
@@ -198,9 +218,8 @@ function has_residual_hijack_dns(uci_cursor) {
 	try {
 		let proxy_ip = uci_cursor.get(UCI_CONFIG, 'global', 'proxy_server_ip_addr') || '';
 		let proxy_port = uci_cursor.get(UCI_CONFIG, 'global', 'proxy_server_dns_port') || '53';
-		let dhcp_cursor = cursor();
 		let found = false;
-		dhcp_cursor.foreach('dhcp', 'dnsmasq', function(s) {
+		uci_cursor.foreach('dhcp', 'dnsmasq', function(s) {
 			let srvs = (s.server != null) ? ((type(s.server) == 'array') ? s.server : [s.server]) : [];
 			if (s.noresolv == '1' && length(srvs) == 0 && !s.serversfile)
 				found = true;
@@ -350,25 +369,46 @@ const methods = {
 				}
 			} catch (e) {}
 
+			let now = time();
 			let tcp_active = false, udp_active = false;
-			let chain_fd = popen('nft list chain inet ' + NFT_TABLE + ' LAN_MARKFLOW_TCP >/dev/null 2>&1 && echo tcp; nft list chain inet ' + NFT_TABLE + ' LAN_MARKFLOW_UDP >/dev/null 2>&1 && echo udp');
-			if (chain_fd) {
-				let chain_out = chain_fd.read('all') || '';
-				chain_fd.close();
-				tcp_active = (index(chain_out, 'tcp') >= 0);
-				udp_active = (index(chain_out, 'udp') >= 0);
+			let is_clean_idle = (enabled_cfg === 0 && !is_running && !is_degraded && !has_gen && !watchdog_running && !has_dns_backup);
+			if (is_clean_idle && nft_idle_verified_at > 0 && (now - nft_idle_verified_at) >= 0 && (now - nft_idle_verified_at) < 20) {
+				tcp_active = false;
+				udp_active = false;
+			} else {
+				let chain_fd = popen('nft list chains inet 2>/dev/null');
+				if (chain_fd) {
+					let chain_out = chain_fd.read('all') || '';
+					chain_fd.close();
+					let in_fp = false;
+					let tbl_hdr = 'table inet ' + NFT_TABLE + ' {';
+					for (let line in split(chain_out, '\n')) {
+						if (line === tbl_hdr) {
+							in_fp = true;
+							continue;
+						}
+						if (in_fp) {
+							if (line === '}') {
+								in_fp = false;
+								continue;
+							}
+							if (index(line, 'chain LAN_MARKFLOW_TCP') >= 0) tcp_active = true;
+							else if (index(line, 'chain LAN_MARKFLOW_UDP') >= 0) udp_active = true;
+						}
+					}
+				}
+				nft_idle_verified_at = (is_clean_idle && !tcp_active && !udp_active) ? now : 0;
 			}
 			let real_running = (tcp_active || udp_active);
 
 			let in_startup_grace = false;
 			if (is_running) {
 				let st = stat(STATE_FILE);
-				let now = time();
 				if (st && st.mtime && (now - st.mtime) >= 0 && (now - st.mtime) < 5)
 					in_startup_grace = true;
 			}
 
-			let lock_free = (system('flock -n /var/lock/flowproxy.lock -c true >/dev/null 2>&1') === 0);
+			let lock_free = is_lock_free('/var/lock/flowproxy.lock');
 			if (lock_free) {
 				if (enabled_cfg === 0 && !in_startup_grace &&
 				    (real_running || is_running || is_degraded || watchdog_running || has_dns_backup || has_residual_hijack_dns(uci_cursor))) {
@@ -494,7 +534,7 @@ const methods = {
 			try {
 				let st = json(raw);
 				if (st.phase === 'running' && (time() - (st.updated_at || 0)) > 5) {
-					let lock_free = (system('flock -n /var/lock/flowproxy-service-ips.lock -c true >/dev/null 2>&1') === 0);
+					let lock_free = is_lock_free('/var/lock/flowproxy-service-ips.lock');
 					if (lock_free && (time() - (st.updated_at || 0)) > 65) {
 						st.phase = 'done';
 						st.result = false;
@@ -682,9 +722,10 @@ const methods = {
 					let log_stat = stat(LOG_FILE);
 					let content = '';
 					if (log_stat && log_stat.size > 65536) {
-						let fd = popen('tail -c 65536 ' + LOG_FILE);
+						let fd = open(LOG_FILE, 'r');
 						if (fd) {
-							content = fd.read('all');
+							fd.seek(-65536, 2);
+							content = fd.read(65536) || '';
 							fd.close();
 						}
 					} else {
@@ -717,18 +758,82 @@ const methods = {
 
 	get_runtime_config: {
 		call: function() {
-			mkdir('/tmp/flowproxy');
-			let nft_runtime = '(failed)';
-			let fd = popen('/usr/share/flowproxy/generate_nft.sh runtime 2>&1');
-			if (fd) {
-				nft_runtime = fd.read('all') || '(failed)';
+			let uci_cursor = cursor();
+			let rtable = safe_trim(uci_cursor.get(UCI_CONFIG, 'global', 'routing_table') || '888');
+			if (!match(rtable, /^[0-9]+$/)) rtable = '888';
+
+			let out = ['--- [ nftables live rules ] ---'];
+			let nft_fd = popen('nft list table inet ' + NFT_TABLE + ' 2>/dev/null');
+			let nft_raw = '';
+			if (nft_fd) {
+				nft_raw = nft_fd.read('all') || '';
+				nft_fd.close();
+			}
+			if (safe_trim(nft_raw)) {
+				let skip = false;
+				let cnt = 0;
+				let raw_lines = split(nft_raw, '\n');
+				if (length(raw_lines) > 0 && raw_lines[length(raw_lines) - 1] === '')
+					pop(raw_lines);
+				for (let line in raw_lines) {
+					if (index(line, 'elements = {') >= 0) {
+						push(out, line);
+						if (index(line, '}') < 0) {
+							skip = true;
+							cnt = 0;
+						}
+						continue;
+					}
+					if (skip) {
+						if (index(line, '}') >= 0) {
+							if (cnt >= 20)
+								push(out, '\t\t\t     ... (items truncated for preview)');
+							push(out, line);
+							skip = false;
+							continue;
+						}
+						cnt++;
+						if (cnt < 20) push(out, line);
+						continue;
+					}
+					push(out, line);
+				}
+			} else {
+				push(out, '(table not found)');
+			}
+
+			let read_cmd = function(cmd) {
+				let fd = popen(cmd);
+				if (!fd) return '';
+				let s = fd.read('all') || '';
 				fd.close();
+				return safe_trim(s);
+			};
+
+			push(out, '');
+			push(out, '--- [ IPv4 policy rules & table ' + rtable + ' ] ---');
+			let r4 = read_cmd('ip -4 rule show 2>/dev/null');
+			if (r4) push(out, r4);
+			let rt4 = read_cmd('ip -4 route show table ' + rtable + ' 2>/dev/null');
+			push(out, rt4 || '(IPv4 table empty)');
+
+			push(out, '');
+			push(out, '--- [ IPv6 policy rules & table ' + rtable + ' ] ---');
+			let r6 = read_cmd('ip -6 rule show 2>/dev/null');
+			if (r6) push(out, r6);
+			let rt6 = read_cmd('ip -6 route show table ' + rtable + ' 2>/dev/null');
+			push(out, rt6 || '(IPv6 table empty)');
+
+			if (access('/usr/sbin/flowproxy-engine', 'x')) {
+				push(out, '');
+				push(out, '--- [ ZTE NPU & SE-DDR Hardware Offload Telemetry ] ---');
+				let npu_raw = read_cmd('/usr/sbin/flowproxy-engine npu-status 2>/dev/null');
+				if (npu_raw) push(out, npu_raw);
 			}
 
 			let dns_lines = [];
 			try {
-				let dhcp_cursor = cursor();
-				dhcp_cursor.foreach('dhcp', 'dnsmasq', function(s) {
+				uci_cursor.foreach('dhcp', 'dnsmasq', function(s) {
 					let nr = (s.noresolv != null) ? s.noresolv : '0 (WAN resolv.conf.auto)';
 					push(dns_lines, 'noresolv: ' + nr);
 					if (s.dns_redirect != null) push(dns_lines, 'dns_redirect: ' + s.dns_redirect);
@@ -742,27 +847,31 @@ const methods = {
 				});
 			} catch (e) {}
 
-			let dns_runtime = '\n--- [ DNSmasq Runtime Configuration ] ---\n' +
-				(length(dns_lines) > 0 ? join('\n', dns_lines) : '(no active dnsmasq overrides)');
+			push(out, '');
+			push(out, '--- [ DNSmasq Runtime Configuration ] ---');
+			push(out, length(dns_lines) > 0 ? join('\n', dns_lines) : '(no active dnsmasq overrides)');
 
-			return { runtime: safe_trim(nft_runtime + dns_runtime) };
+			return { runtime: safe_trim(join('\n', out)) };
 		}
 	},
 
 	start_service: {
 		call: function() {
+			nft_idle_verified_at = 0;
 			return { result: (system('/etc/init.d/flowproxy start >/dev/null 2>&1') === 0) };
 		}
 	},
 
 	stop_service: {
 		call: function() {
+			nft_idle_verified_at = 0;
 			return { result: (system('/etc/init.d/flowproxy stop >/dev/null 2>&1') === 0) };
 		}
 	},
 
 	restart_service: {
 		call: function() {
+			nft_idle_verified_at = 0;
 			return { result: (system('/etc/init.d/flowproxy restart >/dev/null 2>&1') === 0) };
 		}
 	},

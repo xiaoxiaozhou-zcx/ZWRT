@@ -40,8 +40,7 @@ function openManualCertModal(certId, onSaved) {
 			cancelBtn.disabled = true;
 			saveBtn.disabled = true;
 			saveBtn.classList.add('spinning');
-			uci.save().then(function() { return uci.apply(); }).catch(function() {}).then(function() {
-				ui.changes.setIndicator(0);
+			api.applyIfDirty().then(function() {
 				return api.saveManualCert(certId, cval, kval);
 			}).then(function(res) {
 				if (res && res.ok) {
@@ -86,21 +85,30 @@ function allocCertSectionId() {
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
 			if (!uci.get('lumen', 'config'))
 				uci.add('lumen', 'main', 'config');
-			return api.status().catch(function() { return {}; });
+			return res[1];
 		});
 	},
 
 	render: function(latestSt) {
 		latestSt = latestSt || {};
 		var m, topHost;
+		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
 
-		var refreshLiveState = function() {
+		var refreshLiveState = function(force) {
 			return api.status().then(function(st) {
 				if (!st) return;
+				var sig = api.statusSignature(st);
 				latestSt = st;
+				if (!force && sig === lastSig)
+					return;
+				lastSig = sig;
 				if (topHost)
 					dom.content(topHost, makeTopBar(st));
 				if (m && !document.querySelector('body.modal-overlay-active')) {
@@ -196,7 +204,26 @@ return view.extend({
 		};
 
 		topHost = E('div', {}, [ makeTopBar(latestSt) ]);
-		poll.add(refreshLiveState, 10);
+		var onVisChange = function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshLiveState(false).finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
+		poll.add(function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
+			pollBusy = true;
+			return refreshLiveState(false).finally(function() { pollBusy = false; });
+		}, 10);
 
 		m = new form.Map('lumen', _('SSL 证书'),
 			_('支持 ACME v2 DNS-01 泛域名自动签发、按周期自动续签与手动 PEM 证书管理，反向代理自动按 SNI 域名匹配。'));

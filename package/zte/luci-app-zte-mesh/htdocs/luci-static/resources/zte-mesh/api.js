@@ -246,13 +246,26 @@ var callClientAction = rpc.declare({
 	expect: { '': {} }
 });
 
+var callNodeUpgrade = rpc.declare({
+	object: 'luci.zte_mesh',
+	method: 'node_upgrade',
+	params: [ 'payload' ],
+	expect: { '': {} }
+});
+
+var callUpgradeStatus = rpc.declare({
+	object: 'luci.zte_mesh',
+	method: 'upgrade_status',
+	expect: { '': {} }
+});
+
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
 		return;
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r1';
+	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=3.0.0-r5';
 	document.head.appendChild(link);
 }
 
@@ -444,7 +457,16 @@ function truncPx(str, maxPx, fontSize) {
 function renderMeshTopologySvg(nodes, onSelectNode) {
 	var list = Array.isArray(nodes) ? nodes : [];
 	if (!list.length)
-		return svgEl('svg', { 'class': 'zmesh-topo-svg', 'width': '720', 'height': '180', 'viewBox': '0 0 720 180', 'preserveAspectRatio': 'xMidYMid meet' });
+		return svgEl('svg', {
+			'class': 'zmesh-topo-svg',
+			'width': '720',
+			'height': '180',
+			'viewBox': '0 0 720 180',
+			'preserveAspectRatio': 'xMidYMid meet',
+			'data-natural-w': '720',
+			'data-natural-h': '180',
+			'style': '--zmesh-topo-w:720px;aspect-ratio:720/180;'
+		});
 
 	var NODE_W = 268, NODE_H = 100;
 	var CLI_W = 214, CLI_H = 46;
@@ -586,7 +608,8 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 		'viewBox': '0 0 ' + width + ' ' + height,
 		'preserveAspectRatio': 'xMidYMid meet',
 		'data-natural-w': String(width),
-		'data-natural-h': String(height)
+		'data-natural-h': String(height),
+		'style': '--zmesh-topo-w:' + width + 'px;aspect-ratio:' + width + '/' + height + ';'
 	});
 
 	edges.forEach(function(edge) {
@@ -1175,7 +1198,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 				okBtn
 			])
 		])
-	], 'cbi-modal');
+	], 'cbi-modal', 'zmesh-modal-sm');
 }
 
 return baseclass.extend({
@@ -1192,6 +1215,8 @@ return baseclass.extend({
 	saveAdvanced: callSaveAdvanced,
 	meshAction: callMeshAction,
 	clientAction: callClientAction,
+	nodeUpgrade: callNodeUpgrade,
+	upgradeStatus: callUpgradeStatus,
 	pill: pill,
 	roleLabel: roleLabel,
 	archLabel: archLabel,

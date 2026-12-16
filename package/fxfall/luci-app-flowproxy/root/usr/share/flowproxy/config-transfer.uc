@@ -35,7 +35,7 @@ function strip_zone(v) {
 }
 
 function ipv4(value) {
-	if (type(value) != 'string' || !match(value, /^\d+\.\d+\.\d+\.\d+$/)) return false;
+	if (type(value) != 'string' || !match(value, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) return false;
 	for (let part in split(value, '.')) {
 		if (int(part) > 255 || (length(part) > 1 && substr(part, 0, 1) == '0')) return false;
 	}
@@ -51,7 +51,7 @@ function ipv6(value) {
 function bounded(options, name, min, max) {
 	let value = options[name];
 	if (value == null) return;
-	check(type(value) == 'string' && match(value, /^\d+$/) && int(value) >= min && int(value) <= max,
+	check(type(value) == 'string' && match(value, /^[0-9]+$/) && int(value) >= min && int(value) <= max,
 		'Invalid numeric setting: ' + name);
 }
 

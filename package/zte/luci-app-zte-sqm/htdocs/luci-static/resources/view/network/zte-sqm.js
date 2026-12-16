@@ -1019,14 +1019,33 @@ return view.extend({
 		return s;
 	},
 
+	customTextLoaded: false,
+	customTextLoading: false,
+	overviewPollTick: 0,
+
+	ensureCustomOafLoaded: function() {
+		var self = this;
+		if (this.customTextLoaded || this.customTextLoading)
+			return Promise.resolve();
+		this.customTextLoading = true;
+		return L.resolveDefault(fs.read_direct(CUSTOM_OAF_PATH), '').then(function(txt) {
+			self.customTextLoading = false;
+			self.customTextLoaded = true;
+			if (!self.customTextRef)
+				self.customTextRef = { value: txt || '', dirty: false };
+			else if (!self.customTextRef.dirty)
+				self.customTextRef.value = txt || '';
+			if (self.activePanel === 'rules')
+				self.refreshActiveView(true);
+		});
+	},
+
 	load: function() {
 		var self = this;
 		return Promise.all([
 			uci.load('sqm-npu'),
 			self.execJson(['status'], {}),
-			self.execJson(['mac-snap'], { available: false, clients: [], rules: [] }),
-			L.resolveDefault(fs.read_direct(CUSTOM_OAF_PATH), ''),
-			L.resolveDefault(network.getNetworks(), [])
+			self.execJson(['mac-snap'], { available: false, clients: [], rules: [] })
 		]);
 	},
 
@@ -1323,6 +1342,7 @@ return view.extend({
 						'title': dbInfo.detailText + '（点击跳转应用规则中心）',
 						'click': function() {
 							self.activePanel = 'rules';
+							self.ensureCustomOafLoaded();
 							self.refreshActiveView();
 						}
 					}, [
@@ -1349,11 +1369,13 @@ return view.extend({
 					'class': 'zsqm-tab' + (active ? ' is-active' : ''),
 					'click': function() {
 						self.activePanel = t.id;
+						if (t.id === 'rules')
+							self.ensureCustomOafLoaded();
 						self.refreshActiveView();
 						if ((t.id === 'flows' && !self.lastConns) ||
 						    (t.id === 'behavior' && self.histRangeMode !== 'today') ||
 						    (t.id !== 'behavior' && self.histRangeMode !== 'today'))
-							self.fetchPanelData();
+							self.fetchPanelData(false);
 					}
 				}, [
 					E('div', { 'class': 'zsqm-tab-head' }, [
@@ -3468,6 +3490,7 @@ return view.extend({
 
 		ta.addEventListener('input', function() {
 			customTextRef.value = ta.value;
+			customTextRef.dirty = true;
 		});
 
 		var fileInput = E('input', {
@@ -4010,9 +4033,10 @@ return view.extend({
 						'type': 'button',
 						'class': 'cbi-button cbi-button-reset',
 						'click': function() {
-							return fs.exec('/usr/sbin/sqm-npu-ctl', ['flow-limit', 'clear']).then(function() {
-								return fs.exec('/usr/sbin/sqm-npu-ctl', ['app-limit', 'clear']);
-							}).then(function() {
+							return Promise.all([
+								fs.exec('/usr/sbin/sqm-npu-ctl', ['flow-limit', 'clear']),
+								fs.exec('/usr/sbin/sqm-npu-ctl', ['app-limit', 'clear'])
+							]).then(function() {
 								return self.runCtlAndRefresh(['host-limit', 'clear'], _('Cleared all per-flow, group, and MAC hardware rate limits.'));
 							});
 						}
@@ -4083,11 +4107,17 @@ return view.extend({
 		return ['mac-snap'];
 	},
 
-	fetchPanelData: function() {
+	fetchPanelData: function(fromPoll) {
 		var self = this;
 		var seq = ++self.panelReqSeq;
 		var reqPanel = self.activePanel;
-		var wantMac = (reqPanel === 'overview' || reqPanel === 'behavior' || reqPanel === 'schedule');
+		var wantMac = (reqPanel === 'behavior');
+		if (reqPanel === 'overview') {
+			self.overviewPollTick++;
+			wantMac = (!fromPoll || !self.lastMacSnap || (self.overviewPollTick % 2) === 0);
+		} else if (reqPanel === 'schedule') {
+			wantMac = (!fromPoll || !self.lastMacSnap);
+		}
 		var wantFlows = (reqPanel === 'flows');
 		var tasks = [self.execJson(['status'], {})];
 		if (wantMac)
@@ -4198,8 +4228,11 @@ return view.extend({
 		var self = this;
 		self.lastStatus = data[1] || {};
 		self.lastMacSnap = data[2] || { clients: [], rules: [] };
-		self.customTextRef = { value: data[3] || '' };
-		self.netAliasMap = self.buildNetAliasMap(data[4]);
+		self.customTextRef = { value: '', dirty: false };
+		self.netAliasMap = {};
+		L.resolveDefault(network.getNetworks(), []).then(function(nets) {
+			self.netAliasMap = self.buildNetAliasMap(nets);
+		});
 
 		var styleEl = E('style', {}, STYLESHEET);
 		self.dashRoot = E('div', { 'class': 'zsqm-wrap' });
@@ -4207,6 +4240,7 @@ return view.extend({
 
 		poll.add(function() {
 			if (self.pollPaused) return Promise.resolve();
+			if (typeof document !== 'undefined' && document.hidden) return Promise.resolve();
 			/* Never clobber textarea editing on Rules tab, historical date views, or active inputs inside dashboard */
 			if (self.activePanel === 'rules') return Promise.resolve();
 			if (self.activePanel === 'behavior' && self.histRangeMode !== 'today') return Promise.resolve();
@@ -4215,7 +4249,7 @@ return view.extend({
 			    self.dashRoot.contains(ae) &&
 			    (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT'))
 				return Promise.resolve();
-			return self.fetchPanelData();
+			return self.fetchPanelData(true);
 		}, 3);
 
 		var m = new form.Map('sqm-npu', '', '');

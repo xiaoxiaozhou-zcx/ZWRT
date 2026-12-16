@@ -1395,7 +1395,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		 *  - p2-8 (+0x08 bit 11): mux 1 = gpio2.1 (opsd-gpios).
 +		 *  - p2-9 (+0x08 bit 12): mux 1 = gpio2.2 (txp-gpios, active-low).
 +		 */
-+		if (pon->pinctrl_base) {
++		if (pon->pinctrl_base && !pon->dev->pins) {
 +			u32 val, next;
 +
 +			if (pon->use_hw_i2c0) {
@@ -9719,7 +9719,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  		return -EOPNOTSUPP;
  	if (zx279133_qos_conflicts(np->eth, port))
  		return -EBUSY;
-@@ -3260,9 +3247,10 @@
+@@ -3258,9 +3245,10 @@
  		struct net_device *pon = READ_ONCE(eth->pon_ndev);
  		unsigned int i;
  
@@ -9733,7 +9733,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
  			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
  		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
-@@ -3270,8 +3258,6 @@
+@@ -3268,8 +3256,6 @@
  			if (ndev && (wan_mask & BIT(eth->phys_ports[i].hw_port)))
  				n += sysfs_emit_at(buf, n, "%s ", ndev->name);
  		}
@@ -9742,7 +9742,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  		n += sysfs_emit_at(buf, n, "\n");
  		return n;
  	}
-@@ -3302,6 +3288,16 @@
+@@ -3300,6 +3286,16 @@
  		return -ENODEV;
  	if (sscanf(buf, "%15s %u", name, &wan) != 2 || wan > 1)
  		return -EINVAL;
@@ -9759,7 +9759,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  	ndev = dev_get_by_name(&init_net, name);
  	if (!ndev)
  		return -ENODEV;
-@@ -3310,17 +3306,14 @@
+@@ -3308,17 +3304,14 @@
  		u8 hw_port = 0;
  
  		ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
@@ -9781,7 +9781,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  		return ret ? ret : count;
  	}
  	ret = zx279133_flow_lan_vid(eth, ndev, &vid);
-@@ -3330,7 +3323,7 @@
+@@ -3328,7 +3321,7 @@
  	dev_put(ndev);
  	if (ret)
  		return ret == -EBUSY ? ret : -EINVAL;
@@ -9790,7 +9790,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  
  	return ret ? ret : count;
  }
-@@ -3450,7 +3443,7 @@
+@@ -3448,7 +3441,7 @@
  
  	if (ret)
  		return ret;
@@ -9799,7 +9799,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  		return -EOPNOTSUPP;
  	if (!meter)
  		return -EINVAL;
-@@ -3532,15 +3525,17 @@
+@@ -3530,15 +3523,17 @@
  EXPORT_SYMBOL_GPL(zte_nppt_ppu_vid_probe);
  
  
@@ -9820,7 +9820,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  	return zx279133_meter_mac_get(&np->meters, np->eth, profile,
  				      slot, download, out);
  }
-@@ -3564,8 +3559,6 @@
+@@ -3562,8 +3557,6 @@
  
  	if (!np || !np->eth)
  		return -ENODEV;
@@ -9829,7 +9829,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
  	ret = zx279133_native_sdt128_io(np->eth, 1, 0, w, false);
  
  	if (ret)
-@@ -3653,3 +3646,42 @@
+@@ -3651,3 +3644,42 @@
  	zx279133_host_watch(np->hosts, slot, mac);
  }
  EXPORT_SYMBOL_GPL(zte_nppt_host_watch);

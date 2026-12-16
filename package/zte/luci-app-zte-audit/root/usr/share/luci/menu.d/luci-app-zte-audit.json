@@ -1,10 +1,10 @@
 {
-	"admin/network/zte-audit": {
+	"admin/services/zte-audit": {
 		"title": "NPU 行为审计",
-		"order": 59,
+		"order": 60,
 		"action": {
 			"type": "view",
-			"path": "network/zte-audit"
+			"path": "services/zte-audit"
 		},
 		"depends": {
 			"acl": [ "luci-app-zte-audit" ],

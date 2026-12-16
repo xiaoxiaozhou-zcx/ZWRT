@@ -115,8 +115,11 @@ return view.extend({
 			band5gBox.style.display = unified ? 'none' : 'flex';
 			band5ghBox.style.display = (!unified && showTriband5gh) ? 'flex' : 'none';
 			if (!unified) {
-				if (!ssid5gInput.value.trim())
-					ssid5gInput.value = ((ssidInput.value.trim() || 'ZWRT') + '-5G').slice(0, 32);
+				var cur2g = ssidInput.value.trim();
+				var cur5g = ssid5gInput.value.trim();
+				var sfx = cfg.essid_suffix || '-5G';
+				if (!cur5g || (cur2g && cur5g === cur2g))
+					ssid5gInput.value = ((cur2g || 'ZWRT') + sfx).slice(0, 32);
 				if (!key5gInput.value && keyInput.value)
 					key5gInput.value = keyInput.value;
 				if (!key5ghInput.value && key5gInput.value)

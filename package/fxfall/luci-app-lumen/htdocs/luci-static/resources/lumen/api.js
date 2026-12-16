@@ -496,10 +496,7 @@ function openAcmeIssueModal(certId, onFinished) {
 		});
 	};
 
-	return uci.save().then(function() {
-		return uci.apply();
-	}).catch(function() {}).then(function() {
-		ui.changes.setIndicator(0);
+	return applyIfDirty().then(function() {
 		return callAcmeIssueStart(certId, true);
 	}).then(function(res) {
 		if (!res || (!res.ok && !res.already_running)) {
@@ -514,6 +511,37 @@ function openAcmeIssueModal(certId, onFinished) {
 		ui.hideModal();
 		ui.addNotification(null, E('p', _('签发请求异常：') + (err.message || err)), 'danger');
 	});
+}
+
+function applyIfDirty() {
+	var hasLocal = !!(uci.state && uci.state.changes && uci.state.changes.lumen && uci.state.changes.lumen.length > 0);
+	var p = hasLocal ? uci.save().catch(function() {}) : Promise.resolve();
+	return p.then(function() {
+		return uci.changes('lumen').catch(function() { return {}; });
+	}).then(function(ch) {
+		var list = (ch && Array.isArray(ch.lumen)) ? ch.lumen : [];
+		if (!hasLocal && list.length === 0)
+			return;
+		return uci.apply().catch(function() {}).then(function() {
+			ui.changes.setIndicator(0);
+		});
+	});
+}
+
+function statusSignature(st) {
+	if (!st) return '';
+	try {
+		return JSON.stringify({
+			e: st.enabled, r: st.running, i: st.on_demand_idle, p: st.pid,
+			ra: st.rss_anon_kb, rk: st.rss_kb, v4: st.wan_ipv4, v6: st.public_ipv6,
+			p64: st.ipv6_prefix64, lc: st.lan_cidr, nf: st.nft_active,
+			pf: st.portfwd_total, pn: st.portfwd_nft, pr: st.portfwd_relay,
+			px: st.proxy_total, dd: st.ddns_total, ct: st.cert_total,
+			st: st.stats, dm: st.ddns, cm: st.certs, aj: st.acme_job
+		});
+	} catch (e) {
+		return '';
+	}
 }
 
 function renderStatusBar(st, actionButtons) {
@@ -675,6 +703,8 @@ return baseclass.extend({
 	addAcmeRenewalOptions: addAcmeRenewalOptions,
 	bindAcmeRenewalLinkage: bindAcmeRenewalLinkage,
 	openAcmeIssueModal: openAcmeIssueModal,
+	applyIfDirty: applyIfDirty,
+	statusSignature: statusSignature,
 	renderStatusBar: renderStatusBar,
 	triggerBackupDownload: triggerBackupDownload,
 	triggerBackupRestore: triggerBackupRestore

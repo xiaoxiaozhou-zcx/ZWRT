@@ -9,19 +9,28 @@
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
-			return api.status().catch(function() { return {}; });
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
+			return res[1];
 		});
 	},
 
 	render: function(latestSt) {
 		latestSt = latestSt || {};
 		var m, topHost;
+		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
 
-		var refreshLiveState = function() {
+		var refreshLiveState = function(force) {
 			return api.status().then(function(st) {
 				if (!st) return;
+				var sig = api.statusSignature(st);
 				latestSt = st;
+				if (!force && sig === lastSig)
+					return;
+				lastSig = sig;
 				if (topHost)
 					dom.content(topHost, makeTopBar(st));
 				if (m && !document.querySelector('body.modal-overlay-active')) {
@@ -40,9 +49,8 @@ return view.extend({
 				E('p', { 'class': 'spinning' }, _('正在提交更改并向 DNS 服务商同步解析记录...'))
 			], 'cbi-modal');
 			return m.save(null, true).catch(function() {}).then(function() {
-				return uci.apply();
-			}).catch(function() {}).then(function() {
-				ui.changes.setIndicator(0);
+				return api.applyIfDirty();
+			}).then(function() {
 				return api.ddnsSync(sectionId || '', true);
 			}).then(function(r) {
 				ui.hideModal();
@@ -55,7 +63,7 @@ return view.extend({
 						E('p', _('同步失败：') + ((r && r.error) || _('请检查服务商密钥或域名配置'))),
 						'danger');
 				}
-				return refreshLiveState();
+				return refreshLiveState(true);
 			}).catch(function(err) {
 				ui.hideModal();
 				ui.addNotification(null, E('p', _('请求异常：') + (err.message || err)), 'danger');
@@ -90,7 +98,26 @@ return view.extend({
 		};
 
 		topHost = E('div', {}, [ makeTopBar(latestSt) ]);
-		poll.add(refreshLiveState, 10);
+		var onVisChange = function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshLiveState(false).finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
+		poll.add(function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
+			pollBusy = true;
+			return refreshLiveState(false).finally(function() { pollBusy = false; });
+		}, 10);
 
 		m = new form.Map('lumen', _('动态域名'),
 			_('自动检测公网 IPv6 (AAAA) 与 IPv4 (A) 地址变更并实时更新至云解析服务商。'));

@@ -16,14 +16,19 @@ var MODE_LABELS = {
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
-			return api.status().catch(function() { return {}; });
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
+			return res[1];
 		});
 	},
 
 	render: function(latestSt) {
 		latestSt = latestSt || {};
 		var topHost = E('div', {}, [ api.renderStatusBar(latestSt) ]);
+		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
 
 		var renderPortCell = function(section_id) {
 			var pr = (uci.get('lumen', section_id, 'proto') || 'tcp').toUpperCase();
@@ -49,10 +54,13 @@ return view.extend({
 			return E('div', { 'style': 'display:flex;align-items:center;flex-wrap:wrap;gap:4px;' }, nodes);
 		};
 
-		poll.add(function() {
+		var refreshLive = function() {
 			return api.status().then(function(st) {
 				if (!st) return;
+				var sig = api.statusSignature(st);
 				latestSt = st;
+				if (sig === lastSig) return;
+				lastSig = sig;
 				dom.content(topHost, api.renderStatusBar(st));
 				if (!document.querySelector('body.modal-overlay-active')) {
 					document.querySelectorAll('td[data-name="_lport_col"]').forEach(function(td) {
@@ -62,6 +70,28 @@ return view.extend({
 					});
 				}
 			}).catch(function() {});
+		};
+
+		var onVisChange = function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshLive().finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
+
+		poll.add(function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
+			pollBusy = true;
+			return refreshLive().finally(function() { pollBusy = false; });
 		}, 10);
 
 		var m = new form.Map('lumen', _('端口转发'),

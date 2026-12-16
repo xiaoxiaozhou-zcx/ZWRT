@@ -146,26 +146,27 @@ return view.extend({
         ]);
     },
 
-    highlightNft: function(text) {
-        if (!text || text.trim() === '') return '<span class="fp-muted">' + _('(no content / table not loaded)') + '</span>';
-        var rules = [
-            { rex: /#(.*)/g, cls: 'comment' },
-            { rex: /\b(table|chain|set|elements|type|flags|hook|priority|policy)\b/g, cls: 'keyword' },
-            { rex: /\b(ip|ip6|tcp|udp|ether|meta|nfproto|l4proto|ct|fib|dnat)\b/g, cls: 'proto' },
-            { rex: /\b(saddr|daddr|sport|dport|mark|iifname|status|maxseg)\b/g, cls: 'match' },
-            { rex: /\b(return|accept|drop|reject|counter|redirect|jump|goto)\b/g, cls: 'action' },
-            { rex: /@[\w_]+/g, cls: 'variable' },
-            { rex: /\{|\}/g, cls: 'bracket' }
-        ];
-        var html = text.replace(/[&<>"']/g, function(m) {
-            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m];
-        });
-        rules.forEach(function(r) {
-            html = html.replace(r.rex, function(match) {
-                return '<span class="nft-' + r.cls + '">' + match + '</span>';
-            });
-        });
-        return html;
+    renderHighlightedNft: function(targetEl, text) {
+        if (!targetEl) return;
+        if (!text || text.trim() === '') {
+            dom.content(targetEl, E('span', { 'class': 'fp-muted' }, _('(no content / table not loaded)')));
+            return;
+        }
+        var frag = document.createDocumentFragment();
+        var rex = /(#[^\n]*)|(@[A-Za-z0-9_]+)|(\{|\})|\b(table|chain|set|elements|type|flags|hook|priority|policy)\b|\b(ip|ip6|tcp|udp|ether|meta|nfproto|l4proto|ct|fib|dnat)\b|\b(saddr|daddr|sport|dport|mark|iifname|status|maxseg)\b|\b(return|accept|drop|reject|counter|redirect|jump|goto)\b/g;
+        var last = 0, m;
+        while ((m = rex.exec(text)) !== null) {
+            if (m.index > last)
+                frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+            var cls = m[1] ? 'comment' : m[2] ? 'variable' : m[3] ? 'bracket' :
+                      m[4] ? 'keyword' : m[5] ? 'proto' : m[6] ? 'match' : 'action';
+            frag.appendChild(E('span', { 'class': 'nft-' + cls }, m[0]));
+            last = rex.lastIndex;
+        }
+        if (last < text.length)
+            frag.appendChild(document.createTextNode(text.slice(last)));
+        targetEl.textContent = '';
+        targetEl.appendChild(frag);
     },
 
     runAsyncUpdateModal: function(map, target, url, filePath, progressText) {
@@ -339,13 +340,23 @@ return view.extend({
     refreshStatus: function(map, node) {
         this._lastStatus = this._lastStatus || {};
         return callGetStatus().then(L.bind(function(status) {
-            if (!status) return;
-            this._lastStatus = status;
-            var isRunning = (status.running == 1);
-            var isDegraded = (status.degraded == 1);
-            var container = node || document;
-            var npu = status.npu || {};
-            var ab = status.adblock || {};
+            this.applyStatus(map, node, status);
+        }, this));
+    },
+
+    applyStatus: function(map, node, status) {
+        if (!status) return;
+        this._lastStatus = status;
+        var sig = JSON.stringify(status);
+        if (sig === this._lastStatusSig && node === this._lastStatusNode)
+            return;
+        this._lastStatusSig = sig;
+        this._lastStatusNode = node;
+        var isRunning = (status.running == 1);
+        var isDegraded = (status.degraded == 1);
+        var container = node || document;
+        var npu = status.npu || {};
+        var ab = status.adblock || {};
 
             var statusEl = container.querySelector('#service-status');
             if (statusEl) {
@@ -546,7 +557,6 @@ return view.extend({
                 if (health.checked_at) text += ' · ' + new Date(health.checked_at * 1000).toLocaleTimeString();
                 dom.content(healthEl, text);
             }
-        }, this));
     },
 
     refreshLogs: function() {
@@ -1403,10 +1413,64 @@ return view.extend({
         sp.subsection.tab('generated', _('Generated Config'));
         sp.subsection.tab('runtime', _('Live Runtime State'));
 
+        var genLoaded = false, genLoading = false;
+        var runLoaded = false, runLoading = false;
+        var logsLoaded = false, logsLoading = false;
+        var loadGeneratedConfig = function(rootEl, force) {
+            if (genLoading || (!force && genLoaded)) return;
+            var el = (rootEl || document).querySelector('#gen-code');
+            if (!el) return;
+            genLoading = true;
+            el.textContent = _('loading...');
+            callGenerateNftConfig().then(function(res) {
+                genLoaded = true;
+                self.renderHighlightedNft(el, (res && res.config) || '');
+            }).catch(function() {
+                el.textContent = _('(failed to load)');
+            }).finally(function() {
+                genLoading = false;
+            });
+        };
+        var loadRuntimeConfig = function(rootEl, force) {
+            if (runLoading || (!force && runLoaded)) return;
+            var el = (rootEl || document).querySelector('#run-code');
+            if (!el) return;
+            runLoading = true;
+            el.textContent = _('loading...');
+            callGetRuntimeConfig().then(function(res) {
+                runLoaded = true;
+                self.renderHighlightedNft(el, (res && res.runtime) || '');
+            }).catch(function() {
+                el.textContent = _('(failed to load)');
+            }).finally(function() {
+                runLoading = false;
+            });
+        };
+        var loadLogsOnce = function(rootEl, force) {
+            if (logsLoading || (!force && logsLoaded)) return;
+            var logEl = (rootEl || document).querySelector('#log-content');
+            if (!logEl) return;
+            logsLoading = true;
+            callGetLogs(500).then(function(logData) {
+                logsLoaded = true;
+                var logs = (logData && Array.isArray(logData.logs)) ? logData.logs : [];
+                logEl.value = logs.length > 0 ? logs.join('\n') : _('no logs available');
+                if (logs.length > 0) logEl.scrollTop = logEl.scrollHeight;
+            }).catch(function() {}).finally(function() {
+                logsLoading = false;
+            });
+        };
+
         o = sp.subsection.taboption('generated', form.DummyValue, '_preview_gen');
         o.render = function() {
-            var node = E('div', { 'style': 'width:100%; box-sizing:border-box; margin-top: 10px;' }, [
+            return E('div', { 'style': 'width:100%; box-sizing:border-box; margin-top: 10px;' }, [
                 E('div', { 'style': 'margin-bottom: 10px' }, [
+                    E('button', {
+                        'type': 'button',
+                        'class': 'cbi-button cbi-button-refresh',
+                        'style': 'margin-right: 8px;',
+                        'click': function() { loadGeneratedConfig(document, true); }
+                    }, [ _('Refresh Status') ]),
                     E('button', {
                         'type': 'button',
                         'class': 'cbi-button cbi-button-apply',
@@ -1421,35 +1485,20 @@ return view.extend({
                 ]),
                 E('pre', { 'class': 'nft-code-view', 'id': 'gen-code' }, [ _('loading...') ])
             ]);
-            callGenerateNftConfig().then(function(res) {
-                var el = node.querySelector('#gen-code');
-                if (el) el.innerHTML = self.highlightNft(res.config || '');
-            });
-            return node;
         };
 
         o = sp.subsection.taboption('runtime', form.DummyValue, '_preview_run');
         o.render = function() {
-            var node = E('div', { 'style': 'width:100%; box-sizing:border-box; margin-top: 10px;' }, [
+            return E('div', { 'style': 'width:100%; box-sizing:border-box; margin-top: 10px;' }, [
                 E('div', { 'style': 'margin-bottom: 10px' }, [
                     E('button', {
                         'type': 'button',
                         'class': 'cbi-button cbi-button-refresh',
-                        'click': function() {
-                            callGetRuntimeConfig().then(function(res) {
-                                var el = node.querySelector('#run-code');
-                                if (el) el.innerHTML = self.highlightNft(res.runtime || '');
-                            });
-                        }
+                        'click': function() { loadRuntimeConfig(document, true); }
                     }, [ _('Refresh Status') ])
                 ]),
                 E('pre', { 'class': 'nft-code-view', 'id': 'run-code' }, [ _('loading...') ])
             ]);
-            callGetRuntimeConfig().then(function(res) {
-                var el = node.querySelector('#run-code');
-                if (el) el.innerHTML = self.highlightNft(res.runtime || '');
-            });
-            return node;
         };
 
         o = s.taboption('logs', form.ListValue, 'log_level', _('Log Level'));
@@ -1461,7 +1510,7 @@ return view.extend({
 
         o = s.taboption('logs', form.DummyValue, '_log_view');
         o.render = function() {
-            var node = E('div', { 'style': 'width:100%; box-sizing:border-box; margin-top: 15px;' }, [
+            return E('div', { 'style': 'width:100%; box-sizing:border-box; margin-top: 15px;' }, [
                 E('div', { 'style': 'margin-bottom: 5px; text-align: left;' }, [
                     E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-refresh', 'click': L.bind(self.refreshLogs, self) }, [ _('Refresh Logs') ]),
                     E('button', {
@@ -1477,22 +1526,64 @@ return view.extend({
                 ]),
                 E('textarea', { 'id': 'log-content', 'readonly': true }, [ _('loading logs...') ])
             ]);
-            callGetLogs(500).then(function(logData) {
-                var logEl = node.querySelector('#log-content');
-                if (logEl) {
-                    var logs = (logData && Array.isArray(logData.logs)) ? logData.logs : [];
-                    logEl.value = logs.length > 0 ? logs.join('\n') : _('no logs available');
-                    if (logs.length > 0) logEl.scrollTop = logEl.scrollHeight;
-                }
-            });
-            return node;
         };
 
         return m.render().then(L.bind(function(node) {
-            this.refreshStatus(m, node);
+            this.applyStatus(m, node, status);
+
+            var previewPane = node.querySelector('div[data-tab="preview"]');
+            var genPane = node.querySelector('div[data-tab="generated"]');
+            var runPane = node.querySelector('div[data-tab="runtime"]');
+            var logsPane = node.querySelector('div[data-tab="logs"]');
+
+            var syncPreviewActive = function() {
+                if (!previewPane || previewPane.getAttribute('data-tab-active') !== 'true')
+                    return;
+                if (runPane && runPane.getAttribute('data-tab-active') === 'true')
+                    loadRuntimeConfig(node, false);
+                else
+                    loadGeneratedConfig(node, false);
+            };
+            if (previewPane)
+                previewPane.addEventListener('cbi-tab-active', syncPreviewActive);
+            if (genPane)
+                genPane.addEventListener('cbi-tab-active', function() {
+                    if (previewPane && previewPane.getAttribute('data-tab-active') === 'true')
+                        loadGeneratedConfig(node, false);
+                });
+            if (runPane)
+                runPane.addEventListener('cbi-tab-active', function() {
+                    if (previewPane && previewPane.getAttribute('data-tab-active') === 'true')
+                        loadRuntimeConfig(node, false);
+                });
+            if (logsPane)
+                logsPane.addEventListener('cbi-tab-active', function() { loadLogsOnce(node, false); });
+
+            syncPreviewActive();
+            if (logsPane && logsPane.getAttribute('data-tab-active') === 'true')
+                loadLogsOnce(node, false);
+
+            var pollBusy = false;
+            var onVisChange = L.bind(function() {
+                if (!document.body.contains(node)) {
+                    document.removeEventListener('visibilitychange', onVisChange);
+                    return;
+                }
+                if (!document.hidden && !pollBusy) {
+                    pollBusy = true;
+                    this.refreshStatus(m, node).catch(function() {}).finally(function() { pollBusy = false; });
+                }
+            }, this);
+            document.addEventListener('visibilitychange', onVisChange);
+
             poll.add(L.bind(function() {
-                if (!document.body.contains(node)) return false;
-                return this.refreshStatus(m, node);
+                if (!document.body.contains(node)) {
+                    document.removeEventListener('visibilitychange', onVisChange);
+                    return false;
+                }
+                if (document.hidden || pollBusy) return;
+                pollBusy = true;
+                return this.refreshStatus(m, node).catch(function() {}).finally(function() { pollBusy = false; });
             }, this), 5);
             return node;
         }, this));
