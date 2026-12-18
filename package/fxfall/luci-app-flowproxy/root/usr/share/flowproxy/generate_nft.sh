@@ -68,7 +68,7 @@ if [ "${1:-}" = "runtime" ]; then
 	ip -6 route show table "$ROUTING_TABLE" 2>/dev/null || echo "(IPv6 table empty)"
 	if [ -x "$FP_ENGINE_BIN" ]; then
 		echo ""
-		echo "--- [ ZTE NPU & SE-DDR Hardware Offload Telemetry ] ---"
+		echo "--- [ ZTE NPU Hardware Offload & FlowProxy SHM Telemetry ] ---"
 		"$FP_ENGINE_BIN" npu-status 2>/dev/null || true
 	fi
 	exit 0

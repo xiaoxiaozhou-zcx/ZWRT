@@ -1,13 +1,14 @@
 #!/bin/sh
 # Non-destructive FlowProxy v2.0.0 migration: preserves user settings and rules
-# while populating NPU/SE-DDR, IPv6 dual-stack, device filter, and AdBlock defaults.
+# while populating NPU offload, IPv6 dual-stack, device filter, and AdBlock defaults.
+
+uci -q delete flowproxy.global.seddr_enable >/dev/null 2>&1 || true
 
 for item in \
 	ipv6_mode:bypass \
 	lan_filter_mode:all \
 	dport_mode:all \
 	npu_offload_assist:1 \
-	seddr_enable:1 \
 	ct_fastpath:auto \
 	tcp_mss_clamp:1 \
 	quic_drop_enabled:0 \

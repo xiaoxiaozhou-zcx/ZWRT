@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -17,42 +18,22 @@
 #include <unistd.h>
 
 /*
- * Self-contained ZTE ZX279133 / ZX279132 NPU & 32 MiB SE-DDR UAPI contract.
+ * Self-contained ZTE ZX279133 / ZX279132 NPU flow telemetry UAPI subset and
+ * FlowProxy v4 WB-cached tmpfs shared-memory contract (FPSM v4 + FPAB v1).
  * Keeps luci-app-flowproxy 100% decoupled from package/zte/ internal sources
  * (ZWRT 7-package boundary) while locking binary ABI sizes via _Static_assert.
  */
 
-#define FP_SEDDR_DEV_PATH		"/dev/zx279133-seddr"
 #define FP_NPU_CTL_DEV_PATH		"/dev/zx279133-ctl"
-#define FP_TMP_ADBLOCK_BIN		"/tmp/flowproxy/adblock.bin"
+#define FP_DEFAULT_SHM_DIR		"/tmp/flowproxy"
 
-#define ZTE_SEDDR_REQUIRED_SIZE		0x02000000U	/* 32 MiB */
-#define ZTE_SEDDR_SUPER_MAGIC		0x5a534452U	/* "ZSDR" */
-#define ZTE_SEDDR_SUPER_OFFSET		0x00000100U
-#define ZTE_SEDDR_SLICES		7U
-#define ZTE_SEDDR_SLICE6_OFFSET		0x01900000U	/* 7 MiB open pool */
-#define ZTE_SEDDR_SLICE6_SIZE		0x00700000U
-#define ZTE_SEDDR_SLICE6_TAG_RSVD	0x52535644U	/* "RSVD" */
-
-/*
- * FlowProxy claims the top 4 MiB of Slice 6 (0x01c00000 .. 0x01ffffff),
- * leaving 3 MiB (0x01900000 .. 0x01bfffff) untouched as headroom.
- */
-#define FP_SEDDR_ARENA_OFFSET		0x01c00000U
-#define FP_SEDDR_ARENA_SIZE		0x00400000U	/* 4 MiB */
-
-#define FP_SEDDR_CTRL_OFFSET		0x00000000U	/* 4 KiB control page */
-#define FP_SEDDR_CTRL_SIZE		0x00001000U
-#define FP_SEDDR_BANK0_OFFSET		0x00001000U	/* 1,792 KiB */
-#define FP_SEDDR_BANK1_OFFSET		0x001c1000U	/* 1,792 KiB */
-#define FP_SEDDR_SINGLE_BANK_MAX	0x001c0000U	/* 1,835,008 B */
-#define FP_SEDDR_MERGED_BANK_MAX	0x00380000U	/* 3,670,016 B (Bank 0+1) */
-
-#define FP_SEDDR_CTRL_MAGIC		0x46505344U	/* "FPSD" */
-#define FP_SEDDR_CTRL_VERSION		2U
+#define FP_SHM_CTRL_MAGIC		0x4650534dU	/* "FPSM" */
+#define FP_SHM_CTRL_VERSION		4U
+#define FP_SHM_PAGE_SIZE		4096U
 
 #define FP_AB_MAGIC			0x46504142U	/* "FPAB" */
 #define FP_AB_VERSION			1U
+#define FP_AB_MAX_IMAGE_BYTES		(16U * 1024U * 1024U)	/* 16 MiB cap */
 
 #define FP_AB_FLAG_BLOCK_EXACT		(1U << 0)
 #define FP_AB_FLAG_BLOCK_SUFFIX		(1U << 1)
@@ -60,41 +41,11 @@
 #define FP_AB_FLAG_ALLOW_SUFFIX		(1U << 3)
 
 #define FP_RECENT_RING_SLOTS		16U
-#define FP_RECENT_HOST_MAX		60U
+#define FP_RECENT_HOST_MAX		56U
 
-struct zte_seddr_slice_desc {
-	uint32_t offset;
-	uint32_t size;
-	uint32_t owner_tag;
-	uint32_t flags;
-};
-
-struct zte_seddr_superblock {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t phys_base;
-	uint32_t total_bytes;
-	struct zte_seddr_slice_desc slices[ZTE_SEDDR_SLICES];
-};
-_Static_assert(sizeof(struct zte_seddr_superblock) == 128,
-	       "zte_seddr_superblock ABI size mismatch");
-
-struct zte_seddr_info_v2 {
-	uint32_t phys_base;
-	uint32_t total_bytes;
-	uint32_t flags;
-	uint32_t reserved;
-	uint64_t active_sdt_mask;
-};
-_Static_assert(sizeof(struct zte_seddr_info_v2) == 24,
-	       "zte_seddr_info_v2 ABI size mismatch");
-
-#define ZTE_SEDDR_IOC_MAGIC		'Z'
-#define ZTE_SEDDR_IOC_GET_INFO_V2	_IOR(ZTE_SEDDR_IOC_MAGIC, 0x03, struct zte_seddr_info_v2)
-
-/* /dev/zx279133-ctl UAPI subset for zero-copy hardware flow & QoS status */
+/* /dev/zx279133-ctl UAPI subset for hardware flow counts (matches linux/zte_npu_ctl.h) */
 #define ZTE_NPU_CTL_VERSION		2U
-#define ZTE_NPU_CTL_IOC_MAGIC		'Z'
+#define ZTE_NPU_CTL_IOC_MAGIC		'N'
 
 #define ZTE_NPU_FLOW_F_UPSTREAM		(1U << 0)
 #define ZTE_NPU_FLOW_F_LAN_ROUTED	(1U << 1)
@@ -123,32 +74,41 @@ struct zte_npu_flows_req {
 _Static_assert(sizeof(struct zte_npu_flows_req) == 32,
 	       "zte_npu_flows_req ABI size mismatch");
 
-#define ZTE_NPU_CTL_IOC_GET_FLOWS	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x03, struct zte_npu_flows_req)
+#define ZTE_NPU_CTL_IOC_DUMP_FLOWS	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x03, struct zte_npu_flows_req)
+#define ZTE_NPU_CTL_IOC_GET_FLOWS	ZTE_NPU_CTL_IOC_DUMP_FLOWS
 
+/*
+ * 64-byte cacheline-sized wait-free per-slot seqlock entry:
+ * Immune to fork()ed TCP workers killed mid-write by alarm(6) SIGALRM.
+ * seq == 0: empty; (seq & 1): writer in-progress or killed; even > 0: committed.
+ */
 struct fp_recent_blocked {
+	uint32_t seq;
 	uint32_t ts;
 	char     host[FP_RECENT_HOST_MAX];
 };
 _Static_assert(sizeof(struct fp_recent_blocked) == 64,
-	       "fp_recent_blocked must be 64-byte word aligned");
+	       "fp_recent_blocked must be 64-byte cacheline aligned");
 
-struct fp_seddr_ctrl {
-	uint32_t magic;			/* FP_SEDDR_CTRL_MAGIC ("FPSD") */
-	uint32_t version;		/* FP_SEDDR_CTRL_VERSION (2) */
-	uint32_t active_bank;		/* 0 = Bank0, 1 = Bank1, 2 = Merged(0+1), 0xff = none */
+struct fp_shm_ctrl {
+	uint32_t magic;			/* FP_SHM_CTRL_MAGIC ("FPSM") */
+	uint32_t version;		/* FP_SHM_CTRL_VERSION (4) */
+	uint32_t gen_seq;		/* Non-zero generation counter bumped on publish/scrub */
+	uint32_t adblock_active;	/* 1 = adblock.bin active, 0 = scrubbed/disabled */
 	uint32_t adblock_bytes;		/* Active FPAB byte length */
-	uint32_t adblock_rules;		/* Active pruned rule count */
+	uint32_t adblock_rules;		/* Active pruned block rule count */
 	uint32_t adblock_allows;	/* Active whitelist rule count */
+	uint32_t adblock_crc32;		/* Active FPAB payload CRC-32 */
 	uint32_t updated_at;		/* Last FPAB compile epoch */
-	uint32_t recent_head;		/* Monotonic ring cursor */
+	uint32_t recent_head;		/* Atomic ticket counter across UDP + fork() TCP workers */
 	uint64_t queries_total;		/* Total DNS queries processed */
 	uint64_t adblock_hits;		/* Total blocked ad queries */
 	uint64_t direct_hits;		/* Total direct-domain queries */
 	uint64_t aaaa_filtered;		/* Total AAAA/HTTPS NODATA synthesized */
 	struct fp_recent_blocked recent[FP_RECENT_RING_SLOTS];
 };
-_Static_assert(sizeof(struct fp_seddr_ctrl) == 1088,
-	       "fp_seddr_ctrl size must remain <= 4096 and 32-bit aligned");
+_Static_assert(sizeof(struct fp_shm_ctrl) == 1096,
+	       "fp_shm_ctrl size must remain <= 4096 and 8-byte aligned");
 
 struct fp_ab_header {
 	uint32_t magic;			/* FP_AB_MAGIC ("FPAB") */
@@ -171,77 +131,6 @@ struct fp_ab_bucket {
 };
 _Static_assert(sizeof(struct fp_ab_bucket) == 16,
 	       "fp_ab_bucket must be 16 bytes");
-
-/*
- * ARM64 Write-Combine (MT_NORMAL_NC) safe accessors:
- * NEVER invoke libc memset/memcpy/memcmp on /dev/zx279133-seddr mappings,
- * because musl's memset executes `dc zva` on >= 64B buffers which triggers
- * synchronous SIGBUS Alignment Fault on Non-Cacheable SE-DDR pages.
- */
-static inline void fp_wc_fence(void)
-{
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
-}
-
-static inline void fp_wc_zero32(volatile void *dst, size_t byte_len)
-{
-	volatile uint32_t *p = (volatile uint32_t *)dst;
-	size_t words = byte_len / 4U;
-	for (size_t i = 0; i < words; i++)
-		p[i] = 0U;
-	volatile uint8_t *tail = (volatile uint8_t *)(p + words);
-	for (size_t i = 0; i < (byte_len & 3U); i++)
-		tail[i] = 0U;
-	fp_wc_fence();
-}
-
-static inline void fp_wc_write_bytes(volatile void *dst, const void *src, size_t byte_len)
-{
-	volatile uint32_t *d32 = (volatile uint32_t *)dst;
-	const uint8_t *s8 = (const uint8_t *)src;
-	size_t words = byte_len / 4U;
-
-	for (size_t i = 0; i < words; i++) {
-		uint32_t v;
-		memcpy(&v, s8 + i * 4U, 4U);
-		d32[i] = v;
-	}
-	volatile uint8_t *dtail = (volatile uint8_t *)(d32 + words);
-	const uint8_t *stail = s8 + words * 4U;
-	for (size_t i = 0; i < (byte_len & 3U); i++)
-		dtail[i] = stail[i];
-	fp_wc_fence();
-}
-
-static inline void fp_wc_read_bytes(void *dst, const volatile void *src, size_t byte_len)
-{
-	fp_wc_fence();
-	const volatile uint32_t *s32 = (const volatile uint32_t *)src;
-	uint8_t *d8 = (uint8_t *)dst;
-	size_t words = byte_len / 4U;
-
-	for (size_t i = 0; i < words; i++) {
-		uint32_t v = s32[i];
-		memcpy(d8 + i * 4U, &v, 4U);
-	}
-	const volatile uint8_t *stail = (const volatile uint8_t *)(s32 + words);
-	uint8_t *dtail = d8 + words * 4U;
-	for (size_t i = 0; i < (byte_len & 3U); i++)
-		dtail[i] = stail[i];
-}
-
-static inline int fp_wc_str_eq(const volatile uint8_t *wc_str, const char *ram_str, size_t len)
-{
-	for (size_t i = 0; i < len; i++) {
-		uint8_t c = wc_str[i];
-		uint8_t r = (uint8_t)ram_str[i];
-		if (r >= 'A' && r <= 'Z')
-			r = (uint8_t)(r + ('a' - 'A'));
-		if (c != r)
-			return 0;
-	}
-	return 1;
-}
 
 /* Compact 16-entry nibble CRC-32 (IEEE 802.3, 64B lookup table, zero zlib). */
 static inline uint32_t fp_crc32_update(uint32_t crc, const void *data, size_t len)
@@ -275,105 +164,284 @@ static inline uint64_t fp_fnv1a64_lower(const char *s, size_t len)
 	return h ? h : 1ULL;
 }
 
-struct fp_seddr_handle {
-	int      fd;
-	void    *base;
-	size_t   size;
-	uint32_t phys_base;
-	int      is_hw_seddr;
+static inline int fp_ci_memeq(const uint8_t *pool_str, const char *host, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		uint8_t r = (uint8_t)host[i];
+		if (r >= 'A' && r <= 'Z')
+			r = (uint8_t)(r + ('a' - 'A'));
+		if (pool_str[i] != r)
+			return 0;
+	}
+	return 1;
+}
+
+static inline const char *fp_shm_dir(void)
+{
+	const char *e = getenv("FP_SHM_DIR");
+	return (e && e[0]) ? e : FP_DEFAULT_SHM_DIR;
+}
+
+static inline void fp_adblock_bin_path(char *buf, size_t cap)
+{
+	snprintf(buf, cap, "%s/adblock.bin", fp_shm_dir());
+}
+
+static inline void fp_telemetry_shm_path(char *buf, size_t cap)
+{
+	snprintf(buf, cap, "%s/telemetry.shm", fp_shm_dir());
+}
+
+static inline void fp_compile_lock_path(char *buf, size_t cap)
+{
+	snprintf(buf, cap, "%s/compile.lock", fp_shm_dir());
+}
+
+static inline int fp_ab_validate_image(const void *base, size_t size,
+				       int verify_crc, struct fp_ab_header *hdr_out)
+{
+	if (!base || size < sizeof(struct fp_ab_header) || size > FP_AB_MAX_IMAGE_BYTES)
+		return -1;
+
+	struct fp_ab_header hdr;
+	memcpy(&hdr, base, sizeof(hdr));
+	if (hdr.magic != FP_AB_MAGIC || hdr.version != FP_AB_VERSION)
+		return -1;
+
+	uint64_t bcnt = (uint64_t)hdr.bucket_mask + 1ULL;
+	if ((bcnt & (bcnt - 1ULL)) != 0ULL || bcnt < 16ULL || bcnt > (1ULL << 20))
+		return -1;
+
+	uint64_t payload = bcnt * sizeof(struct fp_ab_bucket) + (uint64_t)hdr.pool_bytes;
+	if (sizeof(hdr) + payload > (uint64_t)size)
+		return -1;
+
+	if (verify_crc) {
+		uint32_t crc = fp_crc32_update(0U, (const uint8_t *)base + sizeof(hdr),
+					       (size_t)payload);
+		if (crc != hdr.crc32)
+			return -1;
+	}
+
+	if (hdr_out)
+		*hdr_out = hdr;
+	return 0;
+}
+
+struct fp_shm_handle {
+	int                 fd;
+	struct fp_shm_ctrl *ctrl;
 };
 
-static inline void fp_seddr_close(struct fp_seddr_handle *h)
+static inline void fp_shm_close(struct fp_shm_handle *h)
 {
 	if (!h)
 		return;
-	if (h->base && h->base != MAP_FAILED)
-		munmap(h->base, h->size);
+	if (h->ctrl && h->ctrl != MAP_FAILED)
+		munmap(h->ctrl, FP_SHM_PAGE_SIZE);
 	if (h->fd >= 0)
 		close(h->fd);
-	memset(h, 0, sizeof(*h));
+	h->ctrl = NULL;
 	h->fd = -1;
 }
 
-/*
- * Open and validate ZTE 32 MiB SE-DDR Slice 6 arena (or FP_MOCK_SEDDR_FILE for
- * host unit tests). Verifies Slice 0 "ZSDR" superblock confirms Slice 6 is
- * still unowned "RSVD" before mapping 0x01c00000..0x01ffffff.
- */
-static inline int fp_seddr_open(struct fp_seddr_handle *h, int writable)
+static inline void fp_shm_bump_gen(struct fp_shm_ctrl *ctrl)
 {
-	memset(h, 0, sizeof(*h));
-	h->fd = -1;
+	uint32_t g = __atomic_add_fetch(&ctrl->gen_seq, 1U, __ATOMIC_RELEASE);
+	if (g == 0U)
+		(void)__atomic_add_fetch(&ctrl->gen_seq, 1U, __ATOMIC_RELEASE);
+}
 
-	const char *mock_path = getenv("FP_MOCK_SEDDR_FILE");
-	const char *dev_path = (mock_path && mock_path[0]) ? mock_path : FP_SEDDR_DEV_PATH;
-	int oflags = (writable ? O_RDWR : O_RDONLY);
+static inline void fp_shm_hydrate_existing_ab(struct fp_shm_ctrl *ctrl)
+{
+	char ab_path[512];
+	fp_adblock_bin_path(ab_path, sizeof(ab_path));
+
+	int oflags = O_RDONLY;
 #ifdef O_CLOEXEC
 	oflags |= O_CLOEXEC;
 #endif
+	int fd = open(ab_path, oflags);
+	if (fd < 0)
+		return;
 
-	int fd = open(dev_path, oflags);
+	struct stat st;
+	if (fstat(fd, &st) == 0 &&
+	    st.st_size >= (off_t)sizeof(struct fp_ab_header) &&
+	    (uint64_t)st.st_size <= FP_AB_MAX_IMAGE_BYTES) {
+		size_t sz = (size_t)st.st_size;
+		void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+		if (m != MAP_FAILED) {
+			struct fp_ab_header hdr;
+			if (fp_ab_validate_image(m, sz, 1, &hdr) == 0) {
+				ctrl->adblock_bytes = (uint32_t)sz;
+				ctrl->adblock_rules = hdr.rule_count;
+				ctrl->adblock_allows = hdr.allow_count;
+				ctrl->adblock_crc32 = hdr.crc32;
+				ctrl->updated_at = hdr.compiled_at;
+				__atomic_store_n(&ctrl->adblock_active, 1U, __ATOMIC_RELEASE);
+				if (__atomic_load_n(&ctrl->gen_seq, __ATOMIC_RELAXED) == 0U)
+					__atomic_store_n(&ctrl->gen_seq, 1U, __ATOMIC_RELEASE);
+			}
+			munmap(m, sz);
+		}
+	}
+	close(fd);
+}
+
+/*
+ * Open or initialize the 4 KiB WB-cached /tmp/flowproxy/telemetry.shm page.
+ * Allocates physical tmpfs backing with pwrite() (never ftruncate() sparse
+ * holes that could SIGBUS on a full tmpfs) and enforces 0755/0644 even when
+ * called after flowproxy-dns sets umask(077).
+ */
+static inline int fp_shm_open(struct fp_shm_handle *h, int writable)
+{
+	h->fd = -1;
+	h->ctrl = NULL;
+
+	const char *dir = fp_shm_dir();
+	char shm_path[512];
+	fp_telemetry_shm_path(shm_path, sizeof(shm_path));
+
+	if (!writable) {
+		int oflags = O_RDONLY;
+#ifdef O_CLOEXEC
+		oflags |= O_CLOEXEC;
+#endif
+		int fd = open(shm_path, oflags);
+		if (fd < 0)
+			return -1;
+#ifndef O_CLOEXEC
+		(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+		struct stat st;
+		if (fstat(fd, &st) != 0 || st.st_size < (off_t)FP_SHM_PAGE_SIZE) {
+			close(fd);
+			return -1;
+		}
+		void *m = mmap(NULL, FP_SHM_PAGE_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+		if (m == MAP_FAILED) {
+			close(fd);
+			return -1;
+		}
+		const struct fp_shm_ctrl *c = (const struct fp_shm_ctrl *)m;
+		if (__atomic_load_n(&c->magic, __ATOMIC_ACQUIRE) != FP_SHM_CTRL_MAGIC ||
+		    c->version != FP_SHM_CTRL_VERSION) {
+			munmap(m, FP_SHM_PAGE_SIZE);
+			close(fd);
+			return -1;
+		}
+		h->fd = fd;
+		h->ctrl = (struct fp_shm_ctrl *)m;
+		return 0;
+	}
+
+	if (mkdir(dir, 0755) == 0)
+		(void)chmod(dir, 0755);
+
+	int oflags = O_RDWR | O_CREAT;
+#ifdef O_CLOEXEC
+	oflags |= O_CLOEXEC;
+#endif
+	int fd = open(shm_path, oflags, 0644);
 	if (fd < 0)
 		return -1;
 #ifndef O_CLOEXEC
 	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
 
-	uint32_t phys = 0x91000000U;
-	if (mock_path && mock_path[0]) {
-		struct stat st;
-		if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < ZTE_SEDDR_REQUIRED_SIZE) {
-			close(fd);
-			return -1;
+	if (flock(fd, LOCK_EX) != 0) {
+		close(fd);
+		return -1;
+	}
+
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		(void)flock(fd, LOCK_UN);
+		close(fd);
+		return -1;
+	}
+
+	int freshly_created = 0;
+	if (st.st_size < (off_t)FP_SHM_PAGE_SIZE) {
+		(void)fchmod(fd, 0644);
+		uint8_t zero_page[FP_SHM_PAGE_SIZE];
+		memset(zero_page, 0, sizeof(zero_page));
+		struct fp_shm_ctrl *init_c = (struct fp_shm_ctrl *)zero_page;
+		init_c->version = FP_SHM_CTRL_VERSION;
+		init_c->gen_seq = 1U;
+		init_c->magic = FP_SHM_CTRL_MAGIC;
+
+		size_t off = 0;
+		while (off < sizeof(zero_page)) {
+			ssize_t w = pwrite(fd, zero_page + off, sizeof(zero_page) - off, (off_t)off);
+			if (w < 0 && errno == EINTR)
+				continue;
+			if (w <= 0) {
+				(void)flock(fd, LOCK_UN);
+				close(fd);
+				return -1;
+			}
+			off += (size_t)w;
 		}
-		phys = 0x91000000U;
-	} else {
-		struct zte_seddr_info_v2 info;
-		memset(&info, 0, sizeof(info));
-		if (ioctl(fd, ZTE_SEDDR_IOC_GET_INFO_V2, &info) != 0 ||
-		    info.total_bytes < ZTE_SEDDR_REQUIRED_SIZE) {
-			close(fd);
-			return -1;
-		}
-		phys = info.phys_base;
+		freshly_created = 1;
 	}
 
-	/* Inspect Slice 0 superblock (+0x100) to guarantee Slice 6 is unowned "RSVD". */
-	long page_sz = sysconf(_SC_PAGESIZE);
-	if (page_sz <= 0)
-		page_sz = 4096;
-	void *sb_page = mmap(NULL, (size_t)page_sz, PROT_READ, MAP_SHARED, fd, 0);
-	if (sb_page == MAP_FAILED) {
-		close(fd);
-		return -1;
-	}
-	struct zte_seddr_superblock sb;
-	fp_wc_read_bytes(&sb, (const volatile uint8_t *)sb_page + ZTE_SEDDR_SUPER_OFFSET, sizeof(sb));
-	munmap(sb_page, (size_t)page_sz);
-
-	if (sb.magic != ZTE_SEDDR_SUPER_MAGIC ||
-	    sb.total_bytes < ZTE_SEDDR_REQUIRED_SIZE ||
-	    sb.slices[6].offset != ZTE_SEDDR_SLICE6_OFFSET ||
-	    sb.slices[6].size < ZTE_SEDDR_SLICE6_SIZE ||
-	    sb.slices[6].owner_tag != ZTE_SEDDR_SLICE6_TAG_RSVD ||
-	    sb.slices[6].flags != 0U) {
+	void *m = mmap(NULL, FP_SHM_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) {
+		(void)flock(fd, LOCK_UN);
 		close(fd);
 		return -1;
 	}
 
-	int prot = PROT_READ | (writable ? PROT_WRITE : 0);
-	void *arena = mmap(NULL, FP_SEDDR_ARENA_SIZE, prot, MAP_SHARED, fd, (off_t)FP_SEDDR_ARENA_OFFSET);
-	if (arena == MAP_FAILED) {
-		close(fd);
-		return -1;
+	struct fp_shm_ctrl *ctrl = (struct fp_shm_ctrl *)m;
+	if (ctrl->magic != FP_SHM_CTRL_MAGIC || ctrl->version != FP_SHM_CTRL_VERSION) {
+		memset(ctrl, 0, sizeof(*ctrl));
+		ctrl->version = FP_SHM_CTRL_VERSION;
+		ctrl->gen_seq = 1U;
+		__atomic_store_n(&ctrl->magic, FP_SHM_CTRL_MAGIC, __ATOMIC_RELEASE);
+		freshly_created = 1;
+	} else if (__atomic_load_n(&ctrl->gen_seq, __ATOMIC_RELAXED) == 0U) {
+		__atomic_store_n(&ctrl->gen_seq, 1U, __ATOMIC_RELEASE);
 	}
 
+	if (freshly_created)
+		fp_shm_hydrate_existing_ab(ctrl);
+
+	(void)flock(fd, LOCK_UN);
 	h->fd = fd;
-	h->base = arena;
-	h->size = FP_SEDDR_ARENA_SIZE;
-	h->phys_base = phys;
-	h->is_hw_seddr = (mock_path && mock_path[0]) ? 2 : 1;
+	h->ctrl = ctrl;
 	return 0;
+}
+
+static inline void fp_shm_record_blocked(struct fp_shm_ctrl *ctrl, const char *host)
+{
+	if (!ctrl || !host || !host[0])
+		return;
+	if (__atomic_load_n(&ctrl->magic, __ATOMIC_RELAXED) != FP_SHM_CTRL_MAGIC)
+		return;
+
+	uint32_t ticket = __atomic_fetch_add(&ctrl->recent_head, 1U, __ATOMIC_RELAXED);
+	struct fp_recent_blocked *slot = &ctrl->recent[ticket % FP_RECENT_RING_SLOTS];
+
+	uint32_t odd_seq = (ticket << 1) | 1U;
+	uint32_t even_seq = (ticket + 1U) << 1;
+	if (even_seq == 0U)
+		even_seq = 2U;
+
+	__atomic_store_n(&slot->seq, odd_seq, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+
+	uint32_t now_ts = (uint32_t)time(NULL);
+	slot->ts = now_ts ? now_ts : 1U;
+	size_t n = strlen(host);
+	if (n >= FP_RECENT_HOST_MAX)
+		n = FP_RECENT_HOST_MAX - 1U;
+	memcpy(slot->host, host, n);
+	slot->host[n] = '\0';
+
+	__atomic_store_n(&slot->seq, even_seq, __ATOMIC_RELEASE);
 }
 
 /*
@@ -382,29 +450,28 @@ static inline int fp_seddr_open(struct fp_seddr_handle *h, int writable)
  *   0 = PASS (not matched)
  *  -1 = ALLOWED by explicit exception rule (@@||...)
  */
-static inline int fp_ab_lookup_view(const volatile uint8_t *view_base, size_t view_cap,
+static inline int fp_ab_lookup_view(const uint8_t *view_base, size_t view_cap,
 				    const char *host, char *matched_out, size_t matched_cap)
 {
 	if (!view_base || view_cap < sizeof(struct fp_ab_header) || !host || !host[0])
 		return 0;
 
-	struct fp_ab_header hdr;
-	fp_wc_read_bytes(&hdr, view_base, sizeof(hdr));
-	if (hdr.magic != FP_AB_MAGIC || hdr.version != FP_AB_VERSION)
+	const struct fp_ab_header *hdr = (const struct fp_ab_header *)view_base;
+	if (hdr->magic != FP_AB_MAGIC || hdr->version != FP_AB_VERSION)
 		return 0;
 
-	uint64_t bcnt = (uint64_t)hdr.bucket_mask + 1ULL;
+	uint64_t bcnt = (uint64_t)hdr->bucket_mask + 1ULL;
 	if ((bcnt & (bcnt - 1ULL)) != 0ULL || bcnt < 16ULL || bcnt > (1ULL << 20))
 		return 0;
 
 	uint64_t buckets_bytes = bcnt * sizeof(struct fp_ab_bucket);
-	uint64_t total_needed = sizeof(struct fp_ab_header) + buckets_bytes + (uint64_t)hdr.pool_bytes;
+	uint64_t total_needed = sizeof(struct fp_ab_header) + buckets_bytes + (uint64_t)hdr->pool_bytes;
 	if (total_needed > (uint64_t)view_cap)
 		return 0;
 
-	const volatile struct fp_ab_bucket *buckets =
-		(const volatile struct fp_ab_bucket *)(view_base + sizeof(struct fp_ab_header));
-	const volatile uint8_t *pool =
+	const struct fp_ab_bucket *buckets =
+		(const struct fp_ab_bucket *)(view_base + sizeof(struct fp_ab_header));
+	const uint8_t *pool =
 		view_base + sizeof(struct fp_ab_header) + (size_t)buckets_bytes;
 
 	size_t hlen = strlen(host);
@@ -416,7 +483,7 @@ static inline int fp_ab_lookup_view(const volatile uint8_t *view_base, size_t vi
 	/*
 	 * Longest-suffix walk from full host (`a.b.example.com`) up to TLD.
 	 * The first matching level decides: child `@@||allow.example.com^`
-	 * overrides parent `||example.com^` in O(labels) <= 6 probes!
+	 * overrides parent `||example.com^` in O(labels) <= 6 WB-cached probes!
 	 */
 	const char *cur = host;
 	size_t cur_len = hlen;
@@ -424,48 +491,38 @@ static inline int fp_ab_lookup_view(const volatile uint8_t *view_base, size_t vi
 
 	for (;;) {
 		uint64_t h = fp_fnv1a64_lower(cur, cur_len);
-		uint32_t idx = (uint32_t)h & hdr.bucket_mask;
+		uint32_t idx = (uint32_t)h & hdr->bucket_mask;
 
-		for (uint32_t step = 0; step <= hdr.bucket_mask; step++) {
-			const volatile struct fp_ab_bucket *b = &buckets[idx];
-			/* Read two 32-bit halves safely across WC mapping */
-			const volatile uint32_t *b32 = (const volatile uint32_t *)b;
-			uint64_t bh = (uint64_t)b32[0] | ((uint64_t)b32[1] << 32);
-			if (bh == 0ULL)
+		for (uint32_t step = 0; step <= hdr->bucket_mask; step++) {
+			const struct fp_ab_bucket *b = &buckets[idx];
+			if (b->hash64 == 0ULL)
 				break;
-			if (bh == h) {
-				uint32_t str_off = b32[2];
-				uint32_t len_flags = b32[3];
-				uint16_t slen = (uint16_t)(len_flags & 0xffffU);
-				uint16_t flags = (uint16_t)(len_flags >> 16);
-
-				if (slen == cur_len &&
-				    (uint64_t)str_off + slen <= hdr.pool_bytes &&
-				    fp_wc_str_eq(pool + str_off, cur, cur_len)) {
-					uint16_t allow_mask = FP_AB_FLAG_ALLOW_SUFFIX |
-							      (is_exact ? FP_AB_FLAG_ALLOW_EXACT : 0U);
-					uint16_t block_mask = FP_AB_FLAG_BLOCK_SUFFIX |
-							      (is_exact ? FP_AB_FLAG_BLOCK_EXACT : 0U);
-					if (flags & allow_mask) {
-						if (matched_out && matched_cap > 0) {
-							size_t n = cur_len < matched_cap - 1 ? cur_len : matched_cap - 1;
-							memcpy(matched_out, cur, n);
-							matched_out[n] = '\0';
-						}
-						return -1;
+			if (b->hash64 == h && b->str_len == cur_len &&
+			    (uint64_t)b->str_off + cur_len <= hdr->pool_bytes &&
+			    fp_ci_memeq(pool + b->str_off, cur, cur_len)) {
+				uint16_t allow_mask = FP_AB_FLAG_ALLOW_SUFFIX |
+						      (is_exact ? FP_AB_FLAG_ALLOW_EXACT : 0U);
+				uint16_t block_mask = FP_AB_FLAG_BLOCK_SUFFIX |
+						      (is_exact ? FP_AB_FLAG_BLOCK_EXACT : 0U);
+				if (b->flags & allow_mask) {
+					if (matched_out && matched_cap > 0) {
+						size_t n = cur_len < matched_cap - 1 ? cur_len : matched_cap - 1;
+						memcpy(matched_out, cur, n);
+						matched_out[n] = '\0';
 					}
-					if (flags & block_mask) {
-						if (matched_out && matched_cap > 0) {
-							size_t n = cur_len < matched_cap - 1 ? cur_len : matched_cap - 1;
-							memcpy(matched_out, cur, n);
-							matched_out[n] = '\0';
-						}
-						return 1;
-					}
-					break;
+					return -1;
 				}
+				if (b->flags & block_mask) {
+					if (matched_out && matched_cap > 0) {
+						size_t n = cur_len < matched_cap - 1 ? cur_len : matched_cap - 1;
+						memcpy(matched_out, cur, n);
+						matched_out[n] = '\0';
+					}
+					return 1;
+				}
+				break;
 			}
-			idx = (idx + 1U) & hdr.bucket_mask;
+			idx = (idx + 1U) & hdr->bucket_mask;
 		}
 
 		const char *dot = memchr(cur, '.', cur_len);
@@ -480,23 +537,6 @@ static inline int fp_ab_lookup_view(const volatile uint8_t *view_base, size_t vi
 	}
 
 	return 0;
-}
-
-static inline void fp_seddr_record_blocked(volatile struct fp_seddr_ctrl *ctrl, const char *host)
-{
-	if (!ctrl || ctrl->magic != FP_SEDDR_CTRL_MAGIC || !host || !host[0])
-		return;
-	uint32_t seq = ctrl->recent_head;
-	uint32_t slot = seq % FP_RECENT_RING_SLOTS;
-	struct fp_recent_blocked item;
-	memset(&item, 0, sizeof(item));
-	item.ts = (uint32_t)time(NULL);
-	size_t n = strlen(host);
-	if (n >= FP_RECENT_HOST_MAX)
-		n = FP_RECENT_HOST_MAX - 1U;
-	memcpy(item.host, host, n);
-	fp_wc_write_bytes(&ctrl->recent[slot], &item, sizeof(item));
-	ctrl->recent_head = seq + 1U;
 }
 
 #endif /* FLOWPROXY_NPU_H */

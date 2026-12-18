@@ -418,26 +418,53 @@ static int cmd_sanitize_set(int argc, char **argv)
 }
 
 /* =========================================================================
- * 2. Multi-Format AdBlock Compiler -> SE-DDR Slice 6 Ping-Pong Hash Table
+ * 2. Multi-Format AdBlock Compiler -> WB-Cached tmpfs Shared-Memory Hash Table
  * ========================================================================= */
 
+struct arena_chunk {
+	struct arena_chunk *next;
+	size_t              used;
+	size_t              cap;
+	char                data[];
+};
+
 struct raw_rule {
-	char    *domain;
-	uint16_t len;
-	uint16_t flags;
+	const char *domain;
+	uint16_t    len;
+	uint16_t    flags;
 };
 
 struct rule_list {
-	struct raw_rule *items;
-	size_t           len;
-	size_t           cap;
+	struct raw_rule    *items;
+	size_t              len;
+	size_t              cap;
+	struct arena_chunk *arena;
 };
+
+static char *rule_arena_alloc(struct rule_list *rl, size_t n)
+{
+	struct arena_chunk *ch = rl->arena;
+	if (!ch || ch->used + n > ch->cap) {
+		size_t cap = n > 65536U ? n : 65536U;
+		struct arena_chunk *nch = malloc(sizeof(*nch) + cap);
+		if (!nch)
+			return NULL;
+		nch->next = ch;
+		nch->used = 0;
+		nch->cap = cap;
+		rl->arena = nch;
+		ch = nch;
+	}
+	char *p = ch->data + ch->used;
+	ch->used += n;
+	return p;
+}
 
 static int rule_list_push(struct rule_list *rl, const char *dom, size_t len, uint16_t flags)
 {
 	if (!len || len > 253)
 		return 0;
-	if (rl->len >= 350000U)
+	if (rl->len >= 500000U)
 		return 0;
 	if (rl->len == rl->cap) {
 		size_t ncap = rl->cap ? rl->cap * 2U : 4096U;
@@ -447,7 +474,7 @@ static int rule_list_push(struct rule_list *rl, const char *dom, size_t len, uin
 		rl->items = ni;
 		rl->cap = ncap;
 	}
-	char *copy = malloc(len + 1U);
+	char *copy = rule_arena_alloc(rl, len + 1U);
 	if (!copy)
 		return -1;
 	for (size_t i = 0; i < len; i++) {
@@ -464,8 +491,12 @@ static int rule_list_push(struct rule_list *rl, const char *dom, size_t len, uin
 
 static void rule_list_free(struct rule_list *rl)
 {
-	for (size_t i = 0; i < rl->len; i++)
-		free(rl->items[i].domain);
+	struct arena_chunk *ch = rl->arena;
+	while (ch) {
+		struct arena_chunk *next = ch->next;
+		free(ch);
+		ch = next;
+	}
 	free(rl->items);
 	memset(rl, 0, sizeof(*rl));
 }
@@ -563,13 +594,27 @@ static int parse_adblock_line(char *line, uint16_t force_mode, struct rule_list 
 	if (p[0] == '|' && p[1] == '|') {
 		p += 2;
 		const char *end = p;
-		while (*end && *end != '^' && *end != '$' && *end != '/' && *end != '*')
+		while (*end && *end != '^' && *end != '$' && *end != '/' && *end != '*' &&
+		       !isspace((unsigned char)*end) && *end != '#' && *end != '!')
 			end++;
-		if (*end != '\0' && *end != '$' &&
-		    !(*end == '^' && (end[1] == '\0' || end[1] == '$')))
-			return 0;
-		const char *opt = (*end == '$') ? end :
-				  ((*end == '^' && end[1] == '$') ? (end + 1) : NULL);
+		const char *opt = NULL;
+		if (*end == '^') {
+			const char *after = end + 1;
+			while (*after && isspace((unsigned char)*after))
+				after++;
+			if (*after == '$')
+				opt = after;
+			else if (*after != '\0' && *after != '#' && *after != '!')
+				return 0;
+		} else if (*end == '$') {
+			opt = end;
+		} else if (*end != '\0') {
+			const char *after = end;
+			while (*after && isspace((unsigned char)*after))
+				after++;
+			if (*after != '\0' && *after != '#' && *after != '!')
+				return 0;
+		}
 		if (!abp_options_dns_global_ok(opt))
 			return 0;
 		size_t dlen = (size_t)(end - p);
@@ -592,7 +637,8 @@ static int parse_adblock_line(char *line, uint16_t force_mode, struct rule_list 
 		size_t dlen = (size_t)(s2 - s1);
 		if (!valid_ad_domain(s1, dlen))
 			return 0;
-		if (!strcmp(s2 + 1, "#"))
+		/* dnsmasq: server=/dom/# means allow/use default upstream; address=/dom/# means NULL-IP block */
+		if (!strncmp(p, "server=/", 8) && !strcmp(s2 + 1, "#"))
 			is_allow = 1;
 		return rule_list_push(rl, s1, dlen,
 				      is_allow ? FP_AB_FLAG_ALLOW_SUFFIX : FP_AB_FLAG_BLOCK_SUFFIX);
@@ -730,13 +776,53 @@ static uint32_t next_pow2_buckets(size_t items)
 	return p;
 }
 
+static int acquire_compile_lock(void)
+{
+	const char *dir = fp_shm_dir();
+	if (mkdir(dir, 0755) == 0)
+		(void)chmod(dir, 0755);
+
+	char lock_path[512];
+	fp_compile_lock_path(lock_path, sizeof(lock_path));
+	int oflags = O_RDWR | O_CREAT;
+#ifdef O_CLOEXEC
+	oflags |= O_CLOEXEC;
+#endif
+	int lfd = open(lock_path, oflags, 0644);
+	if (lfd < 0)
+		return -1;
+	if (flock(lfd, LOCK_EX) != 0) {
+		close(lfd);
+		return -1;
+	}
+	return lfd;
+}
+
+static void release_compile_lock(int lfd)
+{
+	if (lfd >= 0) {
+		(void)flock(lfd, LOCK_UN);
+		close(lfd);
+	}
+}
+
 static int write_tmp_adblock_file(const char *out_path, const uint8_t *img, size_t img_len)
 {
-	char tmp_path[512];
+	char dir_copy[512];
+	snprintf(dir_copy, sizeof(dir_copy), "%s", out_path);
+	char *slash = strrchr(dir_copy, '/');
+	if (slash && slash != dir_copy) {
+		*slash = '\0';
+		if (mkdir(dir_copy, 0755) == 0)
+			(void)chmod(dir_copy, 0755);
+	}
+
+	char tmp_path[560];
 	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", out_path, (long)getpid());
 	int fd = open(tmp_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
 	if (fd < 0)
 		return -1;
+	(void)fchmod(fd, 0644);
 	size_t off = 0;
 	while (off < img_len) {
 		ssize_t w = write(fd, img + off, img_len - off);
@@ -759,13 +845,15 @@ static int write_tmp_adblock_file(const char *out_path, const uint8_t *img, size
 
 static int cmd_adblock_compile(int argc, char **argv)
 {
-	int use_seddr = 1;
-	const char *out_path = FP_TMP_ADBLOCK_BIN;
+	char default_out[512];
+	fp_adblock_bin_path(default_out, sizeof(default_out));
+	const char *out_path = default_out;
 	struct rule_list rl = { 0 };
 
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--no-seddr")) {
-			use_seddr = 0;
+			/* Retained as a harmless CLI compatibility no-op */
+			continue;
 		} else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
 			out_path = argv[++i];
 		} else if (!strcmp(argv[i], "--allow") && i + 1 < argc) {
@@ -794,12 +882,8 @@ static int cmd_adblock_compile(int argc, char **argv)
 	for (size_t i = 0; i < rl.len; i++) {
 		if (unique_cnt > 0 && !strcmp(rl.items[unique_cnt - 1].domain, rl.items[i].domain)) {
 			rl.items[unique_cnt - 1].flags |= rl.items[i].flags;
-			free(rl.items[i].domain);
-			rl.items[i].domain = NULL;
 		} else {
 			rl.items[unique_cnt] = rl.items[i];
-			if (unique_cnt != i)
-				rl.items[i].domain = NULL;
 			total_str_cap += rl.items[unique_cnt].len;
 			unique_cnt++;
 		}
@@ -885,6 +969,10 @@ static int cmd_adblock_compile(int argc, char **argv)
 	size_t buckets_bytes = (size_t)final_buckets * sizeof(struct fp_ab_bucket);
 	size_t img_len = sizeof(struct fp_ab_header) + buckets_bytes + kept_pool_bytes;
 	size_t padded_len = (img_len + 3U) & ~(size_t)3U;
+	if (padded_len > FP_AB_MAX_IMAGE_BYTES) {
+		rule_list_free(&rl);
+		return 1;
+	}
 
 	uint8_t *img = calloc(1, padded_len);
 	if (!img) {
@@ -930,90 +1018,38 @@ static int cmd_adblock_compile(int argc, char **argv)
 				    buckets_bytes + final_bt.pool_used);
 	memcpy(img, &hdr, sizeof(hdr));
 
-	const char *storage_mode = "tmpfs";
-	int published = 0;
-
-	if (use_seddr) {
-		struct fp_seddr_handle sh;
-		if (fp_seddr_open(&sh, 1) == 0) {
-			volatile struct fp_seddr_ctrl *ctrl =
-				(volatile struct fp_seddr_ctrl *)((volatile uint8_t *)sh.base + FP_SEDDR_CTRL_OFFSET);
-			if (ctrl->magic != FP_SEDDR_CTRL_MAGIC || ctrl->version != FP_SEDDR_CTRL_VERSION) {
-				fp_wc_zero32(ctrl, sizeof(*ctrl));
-				ctrl->version = FP_SEDDR_CTRL_VERSION;
-				ctrl->active_bank = 0xffU;
-				ctrl->magic = FP_SEDDR_CTRL_MAGIC;
-				fp_wc_fence();
-			}
-
-			if (padded_len <= FP_SEDDR_SINGLE_BANK_MAX) {
-				uint32_t cur_bank = ctrl->active_bank;
-				uint32_t next_bank = (cur_bank == 0U) ? 1U : 0U;
-				uint32_t bank_off = (next_bank == 0U) ? FP_SEDDR_BANK0_OFFSET : FP_SEDDR_BANK1_OFFSET;
-				volatile uint8_t *bank_dst = (volatile uint8_t *)sh.base + bank_off;
-
-				/* Two-phase WC commit: invalidate magic, write payload, seal FPAB header last */
-				*(volatile uint32_t *)bank_dst = 0U;
-				fp_wc_fence();
-				fp_wc_write_bytes(bank_dst + sizeof(hdr),
-						  img + sizeof(hdr),
-						  padded_len - sizeof(hdr));
-				fp_wc_write_bytes(bank_dst, &hdr, sizeof(hdr));
-				ctrl->adblock_bytes = (uint32_t)padded_len;
-				ctrl->adblock_rules = block_rules;
-				ctrl->adblock_allows = allow_rules;
-				ctrl->updated_at = hdr.compiled_at;
-				fp_wc_fence();
-				ctrl->active_bank = next_bank;
-				fp_wc_fence();
-
-				unlink(out_path);
-				storage_mode = "seddr";
-				published = 1;
-			} else if (padded_len <= FP_SEDDR_MERGED_BANK_MAX) {
-				volatile uint8_t *bank_dst = (volatile uint8_t *)sh.base + FP_SEDDR_BANK0_OFFSET;
-
-				ctrl->active_bank = 0xffU;
-				*(volatile uint32_t *)bank_dst = 0U;
-				fp_wc_fence();
-				fp_wc_write_bytes(bank_dst + sizeof(hdr),
-						  img + sizeof(hdr),
-						  padded_len - sizeof(hdr));
-				fp_wc_write_bytes(bank_dst, &hdr, sizeof(hdr));
-				ctrl->adblock_bytes = (uint32_t)padded_len;
-				ctrl->adblock_rules = block_rules;
-				ctrl->adblock_allows = allow_rules;
-				ctrl->updated_at = hdr.compiled_at;
-				fp_wc_fence();
-				ctrl->active_bank = 2U;
-				fp_wc_fence();
-
-				unlink(out_path);
-				storage_mode = "seddr_merged";
-				published = 1;
-			} else {
-				ctrl->adblock_bytes = (uint32_t)padded_len;
-				ctrl->adblock_rules = block_rules;
-				ctrl->adblock_allows = allow_rules;
-				ctrl->updated_at = hdr.compiled_at;
-				ctrl->active_bank = 0xffU;
-				fp_wc_fence();
-			}
-			fp_seddr_close(&sh);
-		}
+	int is_default_target = (strcmp(out_path, default_out) == 0);
+	int lfd = is_default_target ? acquire_compile_lock() : -1;
+	if (is_default_target && lfd < 0) {
+		free(img);
+		rule_list_free(&rl);
+		return 1;
 	}
 
-	if (!published) {
-		if (write_tmp_adblock_file(out_path, img, padded_len) != 0) {
-			free(img);
-			rule_list_free(&rl);
-			return 1;
-		}
-		storage_mode = "tmpfs";
+	if (write_tmp_adblock_file(out_path, img, padded_len) != 0) {
+		release_compile_lock(lfd);
+		free(img);
+		rule_list_free(&rl);
+		return 1;
 	}
 
-	printf("{\"result\":true,\"storage\":\"%s\",\"rules\":%u,\"allows\":%u,\"pruned\":%zu,\"bytes\":%zu}\n",
-	       storage_mode, block_rules, allow_rules, pruned_cnt, padded_len);
+	if (is_default_target) {
+		struct fp_shm_handle sh;
+		if (fp_shm_open(&sh, 1) == 0) {
+			sh.ctrl->adblock_bytes = (uint32_t)padded_len;
+			sh.ctrl->adblock_rules = block_rules;
+			sh.ctrl->adblock_allows = allow_rules;
+			sh.ctrl->adblock_crc32 = hdr.crc32;
+			sh.ctrl->updated_at = hdr.compiled_at;
+			__atomic_store_n(&sh.ctrl->adblock_active, 1U, __ATOMIC_RELEASE);
+			fp_shm_bump_gen(sh.ctrl);
+			fp_shm_close(&sh);
+		}
+		release_compile_lock(lfd);
+	}
+
+	printf("{\"result\":true,\"storage\":\"tmpfs\",\"rules\":%u,\"allows\":%u,\"pruned\":%zu,\"bytes\":%zu}\n",
+	       block_rules, allow_rules, pruned_cnt, padded_len);
 
 	free(img);
 	rule_list_free(&rl);
@@ -1021,7 +1057,7 @@ static int cmd_adblock_compile(int argc, char **argv)
 }
 
 /* =========================================================================
- * 3. Live AdBlock Domain Query & SE-DDR Scrub Commands
+ * 3. Live AdBlock Domain Query & Shared-Memory Scrub Commands
  * ========================================================================= */
 
 static void json_print_escaped(const char *s)
@@ -1044,48 +1080,33 @@ static int cmd_adblock_query(int argc, char **argv)
 		fprintf(stderr, "usage: flowproxy-engine adblock-query <domain> [--bin <path>]\n");
 		return 2;
 	}
+	char default_bin[512];
+	fp_adblock_bin_path(default_bin, sizeof(default_bin));
 	const char *domain = argv[2];
-	const char *bin_path = (argc >= 5 && !strcmp(argv[3], "--bin")) ? argv[4] : FP_TMP_ADBLOCK_BIN;
+	const char *bin_path = (argc >= 5 && !strcmp(argv[3], "--bin")) ? argv[4] : default_bin;
 
 	char matched[256] = { 0 };
 	int verdict = 0;
 	const char *storage = "none";
 
-	struct fp_seddr_handle sh;
-	if (fp_seddr_open(&sh, 0) == 0) {
-		const volatile struct fp_seddr_ctrl *ctrl =
-			(const volatile struct fp_seddr_ctrl *)((const volatile uint8_t *)sh.base + FP_SEDDR_CTRL_OFFSET);
-		if (ctrl->magic == FP_SEDDR_CTRL_MAGIC && ctrl->version == FP_SEDDR_CTRL_VERSION) {
-			uint32_t bank = ctrl->active_bank;
-			if (bank == 0U || bank == 1U) {
-				uint32_t off = (bank == 0U) ? FP_SEDDR_BANK0_OFFSET : FP_SEDDR_BANK1_OFFSET;
-				verdict = fp_ab_lookup_view((const volatile uint8_t *)sh.base + off,
-							    FP_SEDDR_SINGLE_BANK_MAX, domain, matched, sizeof(matched));
-				storage = "seddr";
-			} else if (bank == 2U) {
-				verdict = fp_ab_lookup_view((const volatile uint8_t *)sh.base + FP_SEDDR_BANK0_OFFSET,
-							    FP_SEDDR_MERGED_BANK_MAX, domain, matched, sizeof(matched));
-				storage = "seddr_merged";
-			}
-		}
-		fp_seddr_close(&sh);
-	}
-
-	if (!strcmp(storage, "none")) {
-		int fd = open(bin_path, O_RDONLY);
-		if (fd >= 0) {
-			struct stat st;
-			if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(struct fp_ab_header)) {
-				void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-				if (m != MAP_FAILED) {
-					verdict = fp_ab_lookup_view((const volatile uint8_t *)m,
-								    (size_t)st.st_size, domain, matched, sizeof(matched));
+	int fd = open(bin_path, O_RDONLY);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    st.st_size >= (off_t)sizeof(struct fp_ab_header) &&
+		    (uint64_t)st.st_size <= FP_AB_MAX_IMAGE_BYTES) {
+			size_t sz = (size_t)st.st_size;
+			void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+			if (m != MAP_FAILED) {
+				if (fp_ab_validate_image(m, sz, 1, NULL) == 0) {
+					verdict = fp_ab_lookup_view((const uint8_t *)m, sz,
+								    domain, matched, sizeof(matched));
 					storage = "tmpfs";
-					munmap(m, (size_t)st.st_size);
 				}
+				munmap(m, sz);
 			}
-			close(fd);
 		}
+		close(fd);
 	}
 
 	const char *vstr = (verdict > 0) ? "block" : (verdict < 0) ? "allow" : "pass";
@@ -1100,30 +1121,43 @@ static int cmd_adblock_query(int argc, char **argv)
 static int cmd_seddr_scrub(int argc, char **argv)
 {
 	int keep_telemetry = (argc >= 3 && !strcmp(argv[2], "--adblock-only"));
-	unlink(FP_TMP_ADBLOCK_BIN);
 
-	struct fp_seddr_handle sh;
-	if (fp_seddr_open(&sh, 1) == 0) {
-		volatile struct fp_seddr_ctrl *ctrl =
-			(volatile struct fp_seddr_ctrl *)((volatile uint8_t *)sh.base + FP_SEDDR_CTRL_OFFSET);
-		if (keep_telemetry && ctrl->magic == FP_SEDDR_CTRL_MAGIC) {
-			ctrl->active_bank = 0xffU;
-			ctrl->adblock_bytes = 0U;
-			ctrl->adblock_rules = 0U;
-			ctrl->adblock_allows = 0U;
-			fp_wc_fence();
-		} else {
-			fp_wc_zero32(ctrl, FP_SEDDR_CTRL_SIZE);
+	char ab_path[512];
+	fp_adblock_bin_path(ab_path, sizeof(ab_path));
+
+	int lfd = acquire_compile_lock();
+	unlink(ab_path);
+
+	struct fp_shm_handle sh;
+	if (fp_shm_open(&sh, 1) == 0) {
+		__atomic_store_n(&sh.ctrl->adblock_active, 0U, __ATOMIC_RELEASE);
+		sh.ctrl->adblock_bytes = 0U;
+		sh.ctrl->adblock_rules = 0U;
+		sh.ctrl->adblock_allows = 0U;
+		sh.ctrl->adblock_crc32 = 0U;
+		if (!keep_telemetry) {
+			sh.ctrl->updated_at = 0U;
+			__atomic_store_n(&sh.ctrl->queries_total, 0ULL, __ATOMIC_RELAXED);
+			__atomic_store_n(&sh.ctrl->adblock_hits, 0ULL, __ATOMIC_RELAXED);
+			__atomic_store_n(&sh.ctrl->direct_hits, 0ULL, __ATOMIC_RELAXED);
+			__atomic_store_n(&sh.ctrl->aaaa_filtered, 0ULL, __ATOMIC_RELAXED);
+			__atomic_store_n(&sh.ctrl->recent_head, 0U, __ATOMIC_RELAXED);
+			for (uint32_t i = 0; i < FP_RECENT_RING_SLOTS; i++) {
+				__atomic_store_n(&sh.ctrl->recent[i].seq, 0U, __ATOMIC_RELEASE);
+				sh.ctrl->recent[i].ts = 0U;
+				sh.ctrl->recent[i].host[0] = '\0';
+			}
 		}
-		fp_wc_zero32((volatile uint8_t *)sh.base + FP_SEDDR_BANK0_OFFSET, sizeof(struct fp_ab_header));
-		fp_wc_zero32((volatile uint8_t *)sh.base + FP_SEDDR_BANK1_OFFSET, sizeof(struct fp_ab_header));
-		fp_seddr_close(&sh);
+		fp_shm_bump_gen(sh.ctrl);
+		fp_shm_close(&sh);
 	}
+
+	release_compile_lock(lfd);
 	return 0;
 }
 
 /* =========================================================================
- * 4. ZTE NPU Hardware Offload, SE-DDR Arena & Prism Coexistence Telemetry
+ * 4. ZTE NPU Hardware Offload, FlowProxy SHM & Prism Coexistence Telemetry
  * ========================================================================= */
 
 static void read_sysfs_eth_attr(const char *attr_name, char *buf, size_t cap)
@@ -1207,7 +1241,7 @@ static int cmd_npu_status(void)
 		freq.version = ZTE_NPU_CTL_VERSION;
 		freq.max_records = 1U;
 		freq.records_ptr = (uint64_t)(uintptr_t)&one_rec;
-		if (ioctl(ctl_fd, ZTE_NPU_CTL_IOC_GET_FLOWS, &freq) == 0) {
+		if (ioctl(ctl_fd, ZTE_NPU_CTL_IOC_DUMP_FLOWS, &freq) == 0) {
 			npu_present = 1;
 			zcam_flows = freq.total_zcam;
 			ddr_flows = freq.total_ddr;
@@ -1215,50 +1249,60 @@ static int cmd_npu_status(void)
 		close(ctl_fd);
 	}
 
-	int seddr_avail = 0;
-	uint32_t seddr_phys = 0;
-	uint32_t active_bank = 0xffU;
+	const char *ab_storage = "none";
 	uint32_t ab_bytes = 0, ab_rules = 0, ab_allows = 0, ab_updated = 0;
 	uint64_t q_total = 0, ab_hits = 0, dir_hits = 0, aaaa_filt = 0;
-	struct fp_recent_blocked recent[FP_RECENT_RING_SLOTS];
-	uint32_t recent_head = 0;
-	memset(recent, 0, sizeof(recent));
+	struct fp_recent_blocked recent_items[FP_RECENT_RING_SLOTS];
+	size_t recent_cnt = 0;
+	memset(recent_items, 0, sizeof(recent_items));
 
-	struct fp_seddr_handle sh;
-	if (fp_seddr_open(&sh, 0) == 0) {
-		seddr_avail = 1;
-		seddr_phys = sh.phys_base;
-		struct fp_seddr_ctrl snap;
-		fp_wc_read_bytes(&snap, (const volatile uint8_t *)sh.base + FP_SEDDR_CTRL_OFFSET, sizeof(snap));
-		if (snap.magic == FP_SEDDR_CTRL_MAGIC && snap.version == FP_SEDDR_CTRL_VERSION) {
-			active_bank = snap.active_bank;
-			ab_bytes = snap.adblock_bytes;
-			ab_rules = snap.adblock_rules;
-			ab_allows = snap.adblock_allows;
-			ab_updated = snap.updated_at;
-			q_total = snap.queries_total;
-			ab_hits = snap.adblock_hits;
-			dir_hits = snap.direct_hits;
-			aaaa_filt = snap.aaaa_filtered;
-			recent_head = snap.recent_head;
-			memcpy(recent, snap.recent, sizeof(recent));
+	char ab_path[512];
+	fp_adblock_bin_path(ab_path, sizeof(ab_path));
+
+	struct fp_shm_handle sh;
+	if (fp_shm_open(&sh, 0) == 0) {
+		const struct fp_shm_ctrl *c = sh.ctrl;
+		q_total = __atomic_load_n(&c->queries_total, __ATOMIC_RELAXED);
+		ab_hits = __atomic_load_n(&c->adblock_hits, __ATOMIC_RELAXED);
+		dir_hits = __atomic_load_n(&c->direct_hits, __ATOMIC_RELAXED);
+		aaaa_filt = __atomic_load_n(&c->aaaa_filtered, __ATOMIC_RELAXED);
+
+		if (__atomic_load_n(&c->adblock_active, __ATOMIC_ACQUIRE) && access(ab_path, R_OK) == 0) {
+			ab_storage = "tmpfs";
+			ab_bytes = c->adblock_bytes;
+			ab_rules = c->adblock_rules;
+			ab_allows = c->adblock_allows;
+			ab_updated = c->updated_at;
 		}
-		fp_seddr_close(&sh);
+
+		uint32_t head = __atomic_load_n(&c->recent_head, __ATOMIC_ACQUIRE);
+		uint32_t limit = head < FP_RECENT_RING_SLOTS ? head : FP_RECENT_RING_SLOTS;
+		for (uint32_t i = 0; i < limit; i++) {
+			uint32_t idx = (head - 1U - i) % FP_RECENT_RING_SLOTS;
+			const struct fp_recent_blocked *slot = &c->recent[idx];
+			uint32_t s1 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
+			if (s1 == 0U || (s1 & 1U))
+				continue;
+			struct fp_recent_blocked copy;
+			memcpy(&copy, slot, sizeof(copy));
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			uint32_t s2 = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
+			if (s1 == s2 && copy.ts && copy.host[0]) {
+				copy.host[FP_RECENT_HOST_MAX - 1U] = '\0';
+				recent_items[recent_cnt++] = copy;
+			}
+		}
+		fp_shm_close(&sh);
 	}
 
-	const char *ab_storage = "none";
-	if (active_bank == 0U || active_bank == 1U) {
-		ab_storage = "seddr";
-	} else if (active_bank == 2U) {
-		ab_storage = "seddr_merged";
-	} else {
-		int fd = open(FP_TMP_ADBLOCK_BIN, O_RDONLY);
+	if (!strcmp(ab_storage, "none")) {
+		int fd = open(ab_path, O_RDONLY);
 		if (fd >= 0) {
 			struct fp_ab_header th;
 			struct stat st;
 			if (fstat(fd, &st) == 0 &&
 			    read(fd, &th, sizeof(th)) == (ssize_t)sizeof(th) &&
-			    th.magic == FP_AB_MAGIC) {
+			    th.magic == FP_AB_MAGIC && th.version == FP_AB_VERSION) {
 				ab_storage = "tmpfs";
 				ab_bytes = (uint32_t)st.st_size;
 				ab_rules = th.rule_count;
@@ -1269,46 +1313,24 @@ static int cmd_npu_status(void)
 		}
 	}
 
-	if (!seddr_avail) {
-		FILE *tf = fopen("/tmp/flowproxy/dns-stats.txt", "r");
-		if (tf) {
-			unsigned long long qt = 0, ah = 0, dh = 0, af = 0;
-			if (fscanf(tf, "%llu %llu %llu %llu", &qt, &ah, &dh, &af) == 4) {
-				q_total = qt;
-				ab_hits = ah;
-				dir_hits = dh;
-				aaaa_filt = af;
-			}
-			fclose(tf);
-		}
-	}
-
 	printf("{\"npu_present\":%d,\"npu_ready\":%d,\"ppu_version\":", npu_present, npu_ready);
 	json_print_escaped(ppu_ver);
 	printf(",\"ikey_depth\":%llu,\"zcam_flows\":%u,\"ddr_flows\":%u,\"total_hw_flows\":%u"
-	       ",\"prism_tun_active\":%d,\"seddr_avail\":%d,\"seddr_phys\":\"0x%08x\""
-	       ",\"seddr_arena_kb\":%u,\"adblock_storage\":\"%s\",\"adblock_bytes\":%u"
+	       ",\"prism_tun_active\":%d,\"seddr_avail\":0,\"seddr_phys\":\"0x00000000\""
+	       ",\"seddr_arena_kb\":0,\"adblock_storage\":\"%s\",\"adblock_bytes\":%u"
 	       ",\"adblock_rules\":%u,\"adblock_allows\":%u,\"adblock_updated\":%u"
 	       ",\"queries_total\":%llu,\"adblock_hits\":%llu,\"direct_hits\":%llu"
 	       ",\"aaaa_filtered\":%llu,\"recent_blocked\":[",
 	       ikey_depth, zcam_flows, ddr_flows, zcam_flows + ddr_flows,
-	       prism_tun_active, seddr_avail, seddr_phys,
-	       seddr_avail ? (FP_SEDDR_ARENA_SIZE / 1024U) : 0U,
-	       ab_storage, ab_bytes, ab_rules, ab_allows, ab_updated,
+	       prism_tun_active, ab_storage, ab_bytes, ab_rules, ab_allows, ab_updated,
 	       (unsigned long long)q_total, (unsigned long long)ab_hits,
 	       (unsigned long long)dir_hits, (unsigned long long)aaaa_filt);
 
-	int emitted = 0;
-	uint32_t count = recent_head < FP_RECENT_RING_SLOTS ? recent_head : FP_RECENT_RING_SLOTS;
-	for (uint32_t i = 0; i < count; i++) {
-		uint32_t idx = (recent_head - 1U - i) % FP_RECENT_RING_SLOTS;
-		if (!recent[idx].host[0] || !recent[idx].ts)
-			continue;
-		recent[idx].host[FP_RECENT_HOST_MAX - 1U] = '\0';
-		if (emitted++)
+	for (size_t i = 0; i < recent_cnt; i++) {
+		if (i > 0)
 			putchar(',');
-		printf("{\"ts\":%u,\"host\":", recent[idx].ts);
-		json_print_escaped(recent[idx].host);
+		printf("{\"ts\":%u,\"host\":", recent_items[i].ts);
+		json_print_escaped(recent_items[i].host);
 		putchar('}');
 	}
 	puts("]}");

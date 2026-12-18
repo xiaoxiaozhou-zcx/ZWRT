@@ -185,7 +185,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	m->used = false;
 +	if (p->active_buckets)
 +		p->active_buckets--;
-+	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
++	WRITE_ONCE(eth->plcr_active_buckets, p->active_buckets);
 +	return 0;
 +}
 +
@@ -393,7 +393,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	m->uncertain = false;
 +	profile->refs++;
 +	p->active_buckets++;
-+	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
++	WRITE_ONCE(eth->plcr_active_buckets, p->active_buckets);
 +
 +	if (profile->refs == 1) {
 +		p->active_profiles++;

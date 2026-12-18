@@ -99,13 +99,14 @@ function normalize_legacy_global(options) {
 	delete options.monitor_interval;
 	delete options.monitor_fail_threshold;
 	delete options.monitor_recover_threshold;
+	delete options.seddr_enable;
 }
 
 function validate_global(options) {
 	normalize_legacy_global(options);
 	for (let flag in ['enabled', 'tcp_enabled', 'udp_enabled', 'dns_proxy_enabled', 'domain_direct_enabled',
 		'apple_ip_direct_enabled', 'microsoft_ip_direct_enabled', 'device_fallback_enabled', 'node_fallback_enabled',
-		'npu_offload_assist', 'seddr_enable', 'tcp_mss_clamp', 'quic_drop_enabled', 'dns_hijack_enabled',
+		'npu_offload_assist', 'tcp_mss_clamp', 'quic_drop_enabled', 'dns_hijack_enabled',
 		'adblock_enabled', 'adblock_auto_update'])
 		check(options[flag] == null || options[flag] == '0' || options[flag] == '1', 'Invalid switch: ' + flag);
 

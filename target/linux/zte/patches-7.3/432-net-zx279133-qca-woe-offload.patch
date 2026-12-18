@@ -3247,8 +3247,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	       zx279133-ptp.o
  
  npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
--	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o
-+	 zx279133-seddr.o zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o
+-	 zx279133-wifi.o zx279133-woe.o
++	 zx279133-wifi.o zx279133-woe.o zx279133-qca-woe.o
  
  obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
  obj-$(CONFIG_ZTE_ZX279133_RTL8372N) += zx279133-rtl8372n.o
@@ -3297,7 +3297,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #endif /* _ZX279133_WIFI_H */
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -1259,6 +1259,9 @@
+@@ -1243,6 +1243,9 @@
  	bool ppu_wifi_d15_loaded;
  	bool ppu_wifi_d16_loaded;
  	bool ppu_wifi_d17_loaded;
@@ -3307,7 +3307,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	bool wifi_woe_hw_active;
  	bool wifi_woe_ppu_armed;
  	bool wifi_red_relaxed;
-@@ -1293,6 +1296,7 @@
+@@ -1277,6 +1280,7 @@
  	atomic64_t wifi_trap63_rx_packets;
  	atomic64_t wifi_trap64_tx_packets;
  	const struct zte_woe_ops *woe_ops;
@@ -3317,7 +3317,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct notifier_block wifi_switchdev_nb;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -2006,6 +2006,9 @@
+@@ -1972,6 +1972,9 @@
  	ret = zx279133_wanid_debugfs_init(eth);
  	if (ret)
  		return ret;

@@ -2,7 +2,7 @@
 # FlowProxy v2.0 Unified Updater:
 # - Apple & Microsoft 365 service IPv4/IPv6 sets (with custom URL & github_proxy support)
 # - File-backed IPv4/IPv6/MAC/Port nftables sets (chnroute, chnroute6, custom sets)
-# - Multi-source AdBlock list downloader -> C11 SE-DDR Slice 6 ping-pong compiler + SIGHUP reload
+# - Multi-source AdBlock list downloader -> C11 WB-cached shared-memory compiler + SIGHUP reload
 # - Non-blocking --async task runner eliminating rpcd R9 synchronous curl stalls
 
 set -eu
@@ -79,21 +79,61 @@ write_list_status() {
 	mv -f "${status_file}.next" "$status_file"
 }
 
+_FP_CURL_HTTP=""
+curl_supports_http() {
+	if [ -z "$_FP_CURL_HTTP" ]; then
+		if command -v curl >/dev/null 2>&1 &&
+		   curl -V 2>/dev/null | grep -qiE '^Protocols:.*( |^)https( |$)'; then
+			_FP_CURL_HTTP=1
+		else
+			_FP_CURL_HTTP=0
+		fi
+	fi
+	[ "$_FP_CURL_HTTP" = "1" ]
+}
+
 download_url_to() {
 	local raw_url="$1" out="$2" max_bytes="${3:-8388608}"
-	local url
+	local url attempt=0
 	url=$(apply_github_proxy "$raw_url")
 	case "$url" in
 		http://*|https://*) ;;
 		*) return 1 ;;
 	esac
-	if command -v curl >/dev/null 2>&1; then
-		curl --noproxy '*' --proto '=http,https' --location --max-redirs 4 \
-			--fail --silent --show-error --connect-timeout 10 --max-time 50 \
-			--max-filesize "$max_bytes" "$url" -o "$out"
-	else
-		wget -q -O "$out" "$url" --timeout=30 --no-check-certificate
-	fi
+	while [ "$attempt" -lt 2 ]; do
+		attempt=$((attempt + 1))
+		rm -f "$out"
+		if curl_supports_http; then
+			if curl --noproxy '*' --proto '=http,https' --location --max-redirs 4 \
+				--fail --silent --show-error --connect-timeout 10 --max-time 50 \
+				--max-filesize "$max_bytes" "$url" -o "$out"; then
+				return 0
+			fi
+		elif command -v uclient-fetch >/dev/null 2>&1; then
+			if uclient-fetch -q -T 30 -O "$out" "$url"; then
+				local sz
+				sz=$(wc -c < "$out" 2>/dev/null | tr -d ' ')
+				if [ -n "$sz" ] && [ "$sz" -le "$max_bytes" ]; then
+					return 0
+				fi
+				rm -f "$out"
+				return 1
+			fi
+		else
+			if wget -q -O "$out" "$url" --timeout=30 --no-check-certificate; then
+				local sz
+				sz=$(wc -c < "$out" 2>/dev/null | tr -d ' ')
+				if [ -n "$sz" ] && [ "$sz" -le "$max_bytes" ]; then
+					return 0
+				fi
+				rm -f "$out"
+				return 1
+			fi
+		fi
+		[ "$attempt" -lt 2 ] && sleep 2
+	done
+	rm -f "$out"
+	return 1
 }
 
 # Universal extractor for service vendor feeds: supports Clash .list (IP-CIDR / IP-CIDR6),
@@ -450,10 +490,9 @@ write_adblock_status() {
 }
 
 compile_and_notify_adblock() {
-	local seddr_en="$1" allow_f="$2" block_f="$3"
-	shift 3
+	local allow_f="$1" block_f="$2"
+	shift 2
 	set -- --allow "$allow_f" --block "$block_f" "$@"
-	[ "$seddr_en" = "0" ] && set -- "--no-seddr" "$@"
 
 	local out_json=""
 	if out_json=$("$FP_ENGINE_BIN" adblock-compile "$@" 2>/dev/null); then
@@ -482,8 +521,7 @@ compile_and_notify_adblock() {
 
 recompile_adblock_cached() {
 	[ -x "$FP_ENGINE_BIN" ] || return 1
-	local seddr_en urls
-	seddr_en=$(uci -q get flowproxy.global.seddr_enable || true); seddr_en="${seddr_en:-1}"
+	local urls
 	urls=$(uci -q get flowproxy.global.adblock_urls || true)
 	if [ -n "$urls" ] && [ ! -s "$ADBLOCK_SRC_CACHE/src_1.txt" ]; then
 		run_adblock_pass force
@@ -503,7 +541,7 @@ recompile_adblock_cached() {
 	done
 
 	local rc=0
-	compile_and_notify_adblock "$seddr_en" "$work/allow.txt" "$work/block.txt" "$@" || rc=1
+	compile_and_notify_adblock "$work/allow.txt" "$work/block.txt" "$@" || rc=1
 	rm -rf "$work"
 	return "$rc"
 }
@@ -512,11 +550,10 @@ run_adblock_pass() {
 	local mode="${1:-force}"
 	[ -x "$FP_ENGINE_BIN" ] || return 1
 
-	local ab_en auto_upd interval seddr_en cfg_urls
+	local ab_en auto_upd interval cfg_urls
 	ab_en=$(uci -q get flowproxy.global.adblock_enabled || true); ab_en="${ab_en:-0}"
 	auto_upd=$(uci -q get flowproxy.global.adblock_auto_update || true); auto_upd="${auto_upd:-1}"
 	interval=$(uci -q get flowproxy.global.adblock_update_interval || true); interval="${interval:-72}"
-	seddr_en=$(uci -q get flowproxy.global.seddr_enable || true); seddr_en="${seddr_en:-1}"
 	cfg_urls="${FP_OVERRIDE_URLS:-$(uci -q get flowproxy.global.adblock_urls || true)}"
 	case "$interval" in ''|*[!0-9]*) interval=72 ;; esac
 	[ "$interval" -lt 1 ] && interval=1
@@ -527,7 +564,7 @@ run_adblock_pass() {
 		[ -n "$cfg_urls" ] && [ ! -s "$ADBLOCK_SRC_CACHE/src_1.txt" ] && cache_cold=1
 		st_json=$("$FP_ENGINE_BIN" npu-status 2>/dev/null || true)
 		case "$st_json" in
-			*'"adblock_storage":"seddr"'*|*'"adblock_storage":"seddr_merged"'*|*'"adblock_storage":"tmpfs"'*)
+			*'"adblock_storage":"tmpfs"'*)
 				has_active=1
 				;;
 		esac
@@ -576,10 +613,12 @@ run_adblock_pass() {
 	{ uci -q get flowproxy.global.adblock_whitelist || true; } | tr ' ' '\n' > "$work/allow.txt"
 	{ uci -q get flowproxy.global.adblock_custom_domains || true; } | tr ' ' '\n' > "$work/block.txt"
 
-	if [ "$any_url" = "1" ] && [ "$ok_sources" = "0" ] && [ ! -s "$work/block.txt" ]; then
-		write_adblock_status "failed"
-		rm -rf "$work"
-		return 1
+	if [ "$any_url" = "1" ] && [ "$ok_sources" = "0" ]; then
+		if [ -s "$RUNTIME/adblock.bin" ] || [ ! -s "$work/block.txt" ]; then
+			write_adblock_status "failed"
+			rm -rf "$work"
+			return 1
+		fi
 	fi
 
 	set --
@@ -589,7 +628,7 @@ run_adblock_pass() {
 		i=$((i + 1))
 	done
 
-	if compile_and_notify_adblock "$seddr_en" "$work/allow.txt" "$work/block.txt" "$@"; then
+	if compile_and_notify_adblock "$work/allow.txt" "$work/block.txt" "$@"; then
 		rm -rf "$work"
 		return 0
 	fi

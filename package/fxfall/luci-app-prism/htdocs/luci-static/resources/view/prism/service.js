@@ -282,10 +282,6 @@ return view.extend({
 		o.datatype = 'range(1280,9000)';
 		o.default = '1500';
 
-		o = s.taboption('advanced', form.Flag, 'use_reserved_mem', _('预留物理内存状态持久化'),
-			_('使用设备保留内存自动缓存地址映射与配置快照，降低闪存写入磨损并加速重启恢复。'));
-		o.default = '1';
-
 		o = s.taboption('advanced', form.DynamicList, 'lan_ifaces', _('额外受管局域网接口'),
 			_('留空默认自动识别主局域网桥接接口 (br-lan)。'));
 		o.placeholder = 'br-lan';

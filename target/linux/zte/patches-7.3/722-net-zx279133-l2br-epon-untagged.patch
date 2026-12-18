@@ -34,7 +34,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
 ---
 --- a/drivers/net/ethernet/zte/zx279133.h
 +++ b/drivers/net/ethernet/zte/zx279133.h
-@@ -43,6 +43,12 @@
+@@ -42,6 +42,12 @@
  #define ZX279133_PPU_L2BR_D13_EXT_WORDS		144U
  #define ZX279133_PPU_L2BR_D21_PC		7860U
  #define ZX279133_PPU_L2BR_D21_WORDS		16U
@@ -47,7 +47,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  #define ZX279133_MAX_L2_PON_BRIDGES		4U
  #define ZX279133_PPU_TUN_D04_PC		11800U
  #define ZX279133_PPU_TUN_D04_WORDS	56U
-@@ -110,6 +116,7 @@
+@@ -109,6 +115,7 @@
  	u8 pon_pcp;
  	u8 vlan_act;
  	bool mcast_only;
@@ -55,7 +55,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  };
  
  extern int (*zx279133_pon_flow_gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
-@@ -943,6 +950,7 @@
+@@ -942,6 +949,7 @@
  	u8 wifi_port_count;
  	bool vlan_filtered;
  	bool has_pon;
@@ -63,7 +63,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  	bool has_wifi;
  	bool terminates_l3;
  	bool active;
-@@ -997,10 +1005,12 @@
+@@ -996,10 +1004,12 @@
  	u8 l2br_diag_count;
  	bool ppu_l2br_ext_active;
  	bool ppu_l2br_d21_active;
@@ -143,7 +143,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  			    best_wire_vid < 1 || best_wire_vid >= VLAN_VID_MASK)
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
-@@ -1829,8 +1829,11 @@
+@@ -1827,8 +1827,11 @@
  				break;
  			}
  			if (info_hook(0, 0, false, &pinfo) ||
@@ -157,7 +157,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  				rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
  				break;
  			}
-@@ -1975,6 +1978,9 @@
+@@ -1973,6 +1976,9 @@
  	cand.wire_vid = uc_info.wire_vid;
  	cand.pon_pcp = uc_info.pon_pcp & 7U;
  	cand.pon_tci = ((u16)cand.pon_pcp << 13) | (cand.wire_vid & 0x0fffU);
@@ -167,7 +167,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  	cand.gem_id = uc_info.gem_id;
  	cand.usch_qid = uc_info.usch_qid;
  	cand.tcont_idx = uc_info.tcont_idx;
-@@ -2091,8 +2097,10 @@
+@@ -2089,8 +2095,10 @@
  					}
  					if (info_hook(0, 0, false, &pinfo) ||
  					    pinfo.mcast_only ||
@@ -180,7 +180,7 @@ ONU CPU 86-100% idle during the test, dereg=0 eop_err=0, no PPPoE drops.
  						rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
  						break;
  					}
-@@ -2300,6 +2308,9 @@
+@@ -2298,6 +2306,9 @@
  		cand.pon_pcp = uc_info.pon_pcp & 7U;
  		cand.pon_tci = ((u16)cand.pon_pcp << 13) |
  			       (cand.wire_vid & 0x0fffU);

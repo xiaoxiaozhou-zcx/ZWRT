@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=16
+PKG_RELEASE:=17
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -22,7 +22,7 @@ define Package/luci-app-prism/description
   LuCI 25.12 native dual-core (Mihomo + sing-box) policy routing and hardware-offload
   bridge controller with profile management, ucode JSON/YAML synthesis, customizable
   slim geodata & regional CIDR direct sets, LAN/WAN IPv4/IPv6 blacklist & whitelist
-  access control, reserved-RAM state persistence, and NPU direct-TUN & SEC telemetry.
+  access control, and NPU direct-TUN & SEC telemetry.
 endef
 
 define Package/luci-app-prism/conffiles

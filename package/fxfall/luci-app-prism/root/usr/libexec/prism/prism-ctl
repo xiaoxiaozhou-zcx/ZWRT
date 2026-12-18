@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Prism routing controller, YAML profile mixin, FW4 nftables ACL,
-# reserved-RAM persistence, NPU direct-TUN bridge, and core manager.
+# flash-store persistence, NPU direct-TUN bridge, and core manager.
 
 umask 022
 
@@ -932,7 +932,6 @@ load_uci_cfg() {
 	esac
 	config_get CFG_PLUGIN_REPO config plugin_repo ""
 	config_get CFG_STORAGE config storage_dir "/etc/prism"
-	config_get CFG_RSVD_MEM config use_reserved_mem "1"
 	config_get CFG_NPU config npu_offload "1"
 	config_get CFG_DATAPLANE_MODE config dataplane_mode "tun"
 	case "$CFG_DATAPLANE_MODE" in
@@ -1576,53 +1575,7 @@ hydrate_reserved_mem() {
 		ln -sfn "$gf" "$RUNTIME_DIR/$base"
 	done
 
-	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ]; then
-		if [ ! -s "$CFG_PROFILE" ] || [ ! -s "$CFG_MIHOMO_PROFILE" ] || [ ! -s "$CFG_SINGBOX_PROFILE" ]; then
-			local vtar="$RUNTIME_DIR/vault_restore.$$.tar.gz"
-			local vext="$RUNTIME_DIR/vault_ext.$$"
-			if "$MEM_TOOL" load vault "$vtar" 2>/dev/null && [ -s "$vtar" ]; then
-				mkdir -p "$vext"
-				if ( gzip -dc < "$vtar" 2>/dev/null | tar -xf - -C "$vext" 2>/dev/null ); then
-					local vf rel_vf restored_any=0
-					for vf in "/etc/config/prism" "$CFG_MIHOMO_PROFILE" "$CFG_SINGBOX_PROFILE"; do
-						[ -n "$vf" ] || continue
-						rel_vf="${vf#/}"
-						if [ ! -s "$vf" ] && [ -s "$vext/$rel_vf" ]; then
-							mkdir -p "$(dirname "$vf")"
-							cp -f "$vext/$rel_vf" "${vf}.tmp.$$" && mv -f "${vf}.tmp.$$" "$vf"
-							restored_any=1
-						fi
-					done
-					if [ "$restored_any" -eq 1 ]; then
-						load_uci_cfg
-						log_msg "restored missing profile(s) from hardware reserved RAM"
-					fi
-				fi
-				rm -rf "$vext"
-			fi
-			rm -f "$vtar"
-		fi
-		if [ ! -s "$RUNTIME_DIR/$CFG_CACHE_NAME" ]; then
-			local fslot="$RUNTIME_DIR/.fake_slot.$$" fmagic=""
-			if "$MEM_TOOL" load fake "$fslot" 2>/dev/null && [ -s "$fslot" ]; then
-				if command -v hexdump >/dev/null 2>&1; then
-					fmagic="$(hexdump -v -n 2 -e '1/1 "%02x"' "$fslot" 2>/dev/null || true)"
-				fi
-				if [ "$fmagic" = "1f8b" ]; then
-					if ( gzip -dc < "$fslot" 2>/dev/null | tar -xf - -C "$RUNTIME_DIR" 2>/dev/null ); then
-						log_msg "hydrated Fake-IP cache bundle ($CFG_CACHE_NAME) from hardware reserved RAM"
-					fi
-				elif tar -tf "$fslot" >/dev/null 2>&1; then
-					tar -xf "$fslot" -C "$RUNTIME_DIR" 2>/dev/null && \
-						log_msg "hydrated Fake-IP cache tar ($CFG_CACHE_NAME) from hardware reserved RAM"
-				elif [ "$CFG_CACHE_NAME" = "cache.db" ] && [ "$fmagic" != "1f8b" ]; then
-					mv -f "$fslot" "$RUNTIME_DIR/cache.db" 2>/dev/null && \
-						log_msg "hydrated legacy Fake-IP cache.db from hardware reserved RAM"
-				fi
-			fi
-			rm -f "$fslot"
-		fi
-	fi
+
 	for cf in cache.db cache-singbox.db; do
 		if [ ! -s "$RUNTIME_DIR/$cf" ] && [ -s "$CFG_STORAGE/store/$cf" ]; then
 			cp -f "$CFG_STORAGE/store/$cf" "$RUNTIME_DIR/$cf"
@@ -1637,7 +1590,7 @@ flush_reserved_mem() {
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/store" "$CFG_STORAGE/geodata"
 	strip_ui_fonts "$CFG_STORAGE/ui"
 
-	local rf base cf cache_list="" vault_list="/etc/config/prism"
+	local rf base cf
 	for rf in "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat "$RUNTIME_DIR"/*.srs; do
 		[ -f "$rf" ] && [ ! -L "$rf" ] && [ -s "$rf" ] || continue
 		base="$(basename "$rf")"
@@ -1655,27 +1608,7 @@ flush_reserved_mem() {
 			cp -f "$RUNTIME_DIR/$cf" "$CFG_STORAGE/store/${cf}.tmp.$$" && \
 				mv -f "$CFG_STORAGE/store/${cf}.tmp.$$" "$CFG_STORAGE/store/$cf"
 		fi
-		[ -s "$CFG_STORAGE/store/$cf" ] && cache_list="${cache_list:+$cache_list }$cf"
 	done
-	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ] && [ -n "$cache_list" ]; then
-		local ftar="$RUNTIME_DIR/fake_pack.$$.tar.gz"
-		if tar -czf "$ftar" -C "$CFG_STORAGE/store" $cache_list 2>/dev/null; then
-			"$MEM_TOOL" save fake "$ftar" >/dev/null 2>&1 || true
-		fi
-		rm -f "$ftar"
-	fi
-
-	[ -s "$CFG_MIHOMO_PROFILE" ] && vault_list="$vault_list $CFG_MIHOMO_PROFILE"
-	if [ -s "$CFG_SINGBOX_PROFILE" ] && [ "$CFG_SINGBOX_PROFILE" != "$CFG_MIHOMO_PROFILE" ]; then
-		vault_list="$vault_list $CFG_SINGBOX_PROFILE"
-	fi
-	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ]; then
-		local vtar="$RUNTIME_DIR/vault_pack.$$.tar.gz"
-		if tar -czf "$vtar" $vault_list 2>/dev/null; then
-			"$MEM_TOOL" save vault "$vtar" >/dev/null 2>&1 || true
-		fi
-		rm -f "$vtar"
-	fi
 	return 0
 }
 
@@ -1686,7 +1619,6 @@ cmd_wipe_fakeip() {
 		was_running=1
 		/etc/init.d/prism stop </dev/null >/dev/null 2>&1 || true
 	fi
-	[ -x "$MEM_TOOL" ] && "$MEM_TOOL" wipe fake >/dev/null 2>&1 || true
 	rm -f "$RUNTIME_DIR"/cache.db "$RUNTIME_DIR"/cache.db-* "$RUNTIME_DIR"/cache.db.* \
 	      "$RUNTIME_DIR"/cache-singbox.db "$RUNTIME_DIR"/cache-singbox.db-* "$RUNTIME_DIR"/cache-singbox.db.* \
 	      "$CFG_STORAGE/store"/cache.db "$CFG_STORAGE/store"/cache.db-* "$CFG_STORAGE/store"/cache.db.* \

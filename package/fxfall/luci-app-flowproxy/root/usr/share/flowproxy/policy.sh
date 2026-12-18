@@ -31,8 +31,6 @@ fp_policy_load() {
 		zero_ip|nxdomain) FP_ADBLOCK_RESP="$v" ;;
 		*) FP_ADBLOCK_RESP="nxdomain" ;;
 	esac
-	v=$(uci -q get flowproxy.global.seddr_enable || true)
-	FP_SEDDR_ENABLE="${v:-1}"
 
 	FP_SUFFIX=$({ uci -q get flowproxy.global.direct_domain_suffix || true; } | tr ' ' '\n' | awk '
 		NF {
@@ -117,9 +115,9 @@ fp_policy_load() {
 fp_dns_config() {
 	printf 'listen 127.0.0.1 5533\nupstream %s %s\ndirect %s 53\n' \
 		"$FP_UPSTREAM" "$FP_UPSTREAM_PORT" "$FP_DIRECT_DNS"
-	printf 'domain_direct %s\naaaa_filter %s\nadblock %s\nadblock_response %s\nseddr %s\nipv6_set %s\n' \
+	printf 'domain_direct %s\naaaa_filter %s\nadblock %s\nadblock_response %s\nipv6_set %s\n' \
 		"${FP_DOMAIN_ACTIVE:-0}" "${FP_AAAA_FILTER:-0}" "${FP_ADBLOCK:-0}" \
-		"${FP_ADBLOCK_RESP:-nxdomain}" "${FP_SEDDR_ENABLE:-1}" "${FP_IPV6_DIVERT:-0}"
+		"${FP_ADBLOCK_RESP:-nxdomain}" "${FP_IPV6_DIVERT:-0}"
 	if [ "$FP_DOMAIN_ACTIVE" = "1" ]; then
 		local value
 		for value in $FP_SUFFIX; do printf 'suffix %s\n' "$value"; done

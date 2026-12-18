@@ -1,6 +1,6 @@
 #!/bin/sh
 # FlowProxy v2.0 unified runtime library:
-# - ZTE NPU (fnoffload / SE-DDR Slice 6) coordination
+# - ZTE NPU (fnoffload / 16 MiB SE-HASH) coordination
 # - ICMP Redirect & strict RPF trap suppression with exact sysctl backup/restore
 # - Dual-stack (IPv4 + IPv6) policy routing & L2/L3 watchdog probing
 # - Deduplicated fallback plane & self-healing DNS backup/restore
@@ -609,8 +609,8 @@ _run_probe_cmd() {
 iface_supports_arp() {
 	local iface="$1"
 	[ -d "/sys/class/net/$iface" ] || return 1
-	local flags
-	flags=$(cat "/sys/class/net/$iface/flags" 2>/dev/null || true)
+	local flags=""
+	IFS= read -r flags < "/sys/class/net/$iface/flags" 2>/dev/null || flags=""
 	[ -z "$flags" ] && return 0
 	if [ $((flags & 0x98)) -ne 0 ]; then
 		return 1
@@ -660,17 +660,18 @@ write_health_status() {
 	local paused="${2:-0}"
 	local bad="${3:-0}"
 	local good="${4:-0}"
-	mkdir -p /tmp/flowproxy
+	local now="${5:-}"
+	[ -n "$now" ] || now=$(date +%s)
+	[ -d /tmp/flowproxy ] || mkdir -p /tmp/flowproxy
 	printf '{"state":"%s","paused":%s,"failures":%s,"successes":%s,"checked_at":%s}\n' \
-		"$state" "$paused" "$bad" "$good" "$(date +%s)" > "${HEALTH_JSON_FILE}.next"
+		"$state" "$paused" "$bad" "$good" "$now" > "${HEALTH_JSON_FILE}.next"
 	mv -f "${HEALTH_JSON_FILE}.next" "$HEALTH_JSON_FILE"
 }
 
 compute_adblock_sig() {
-	local seddr_en
-	seddr_en=$(uci -q get "$UCI_CONFIG.global.seddr_enable" || true)
 	{
-		printf 'seddr=%s\n' "${seddr_en:-1}"
+		printf 'urls=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_urls" || true)"
+		printf 'resp=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_response" || true)"
 		printf 'allow=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_whitelist" || true)"
 		printf 'block=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_custom_domains" || true)"
 		ls -ln /tmp/flowproxy/adblock-src/src_*.txt 2>/dev/null | awk '{print $5, $6, $7, $8, $9}'
@@ -685,24 +686,20 @@ write_adblock_sig() {
 }
 
 ensure_adblock_compiled() {
-	local ab_en seddr_en
+	local ab_en
 	ab_en=$(uci -q get "$UCI_CONFIG.global.adblock_enabled" || true)
 	[ "${ab_en:-0}" = "1" ] || return 0
 	[ -x "$FP_ENGINE_BIN" ] || return 0
-
-	seddr_en=$(uci -q get "$UCI_CONFIG.global.seddr_enable" || true)
-	local seddr_flag=""
-	[ "${seddr_en:-1}" = "0" ] && seddr_flag="--no-seddr"
 
 	local cur_sig old_sig=""
 	cur_sig=$(compute_adblock_sig)
 	[ -f "$ADBLOCK_SIG_FILE" ] && old_sig=$(cat "$ADBLOCK_SIG_FILE" 2>/dev/null || true)
 
-	# Reuse active FPAB image in SE-DDR or tmpfs only when rules & custom domains signature matches
+	# Reuse active FPAB image in tmpfs shared memory only when rules & custom domains signature matches
 	local st_json
 	st_json=$("$FP_ENGINE_BIN" npu-status 2>/dev/null || true)
 	case "$st_json" in
-		*'"adblock_storage":"seddr"'*|*'"adblock_storage":"seddr_merged"'*|*'"adblock_storage":"tmpfs"'*)
+		*'"adblock_storage":"tmpfs"'*)
 			if [ -n "$cur_sig" ] && [ "$cur_sig" = "$old_sig" ]; then
 				return 0
 			fi
@@ -715,9 +712,7 @@ ensure_adblock_compiled() {
 	{ uci -q get "$UCI_CONFIG.global.adblock_whitelist" || true; } | tr ' ' '\n' > "$allow_f"
 	{ uci -q get "$UCI_CONFIG.global.adblock_custom_domains" || true; } | tr ' ' '\n' > "$block_f"
 
-	set --
-	[ -n "$seddr_flag" ] && set -- "$@" "$seddr_flag"
-	set -- "$@" --allow "$allow_f" --block "$block_f"
+	set -- --allow "$allow_f" --block "$block_f"
 	for f in /tmp/flowproxy/adblock-src/*.txt; do
 		[ -f "$f" ] && set -- "$@" "$f"
 	done

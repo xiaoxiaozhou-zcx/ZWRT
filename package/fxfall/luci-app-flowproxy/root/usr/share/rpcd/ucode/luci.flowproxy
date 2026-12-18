@@ -826,7 +826,7 @@ const methods = {
 
 			if (access('/usr/sbin/flowproxy-engine', 'x')) {
 				push(out, '');
-				push(out, '--- [ ZTE NPU & SE-DDR Hardware Offload Telemetry ] ---');
+				push(out, '--- [ ZTE NPU Hardware Offload & FlowProxy SHM Telemetry ] ---');
 				let npu_raw = read_cmd('/usr/sbin/flowproxy-engine npu-status 2>/dev/null');
 				if (npu_raw) push(out, npu_raw);
 			}

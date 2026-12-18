@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# FlowProxy v2.0 - NPU-Coordinated Traffic Diversion & SE-DDR AdBlock Service
+# FlowProxy v2.0 - NPU-Coordinated Traffic Diversion & Shared-Memory AdBlock Service
 
 START=99
 STOP=10

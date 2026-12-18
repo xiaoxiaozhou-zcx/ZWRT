@@ -313,7 +313,7 @@ return view.extend({
                         }
                     });
                 }
-            }, _('Allow (Whitelist)'));
+            }, _('Whitelist'));
             return E('tr', { 'class': 'tr' }, [
                 E('td', { 'class': 'td' }, [ ts ]),
                 E('td', { 'class': 'td' }, [ E('code', {}, host) ]),
@@ -321,16 +321,16 @@ return view.extend({
             ]);
         });
 
-        ui.showModal(_('Recent Blocked Ad Domains'), [
+        ui.showModal(_('Recent Blocked Domains'), [
             rows.length > 0
                 ? E('table', { 'class': 'table' }, [
                     E('tr', { 'class': 'tr table-titles' }, [
                         E('th', { 'class': 'th' }, _('Time')),
-                        E('th', { 'class': 'th' }, _('Blocked Domain')),
+                        E('th', { 'class': 'th' }, _('Domain')),
                         E('th', { 'class': 'th right' }, _('Action'))
                     ])
                 ].concat(rows))
-                : E('p', {}, _('No blocked domains recorded in the ring buffer yet.')),
+                : E('p', {}, _('No blocked domains recorded yet.')),
             E('div', { 'class': 'button-row' }, [
                 E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'type': 'button', 'click': ui.hideModal }, _('Close'))
             ])
@@ -396,15 +396,15 @@ return view.extend({
                 var nNodes = [];
                 if (npu.npu_present) {
                     if (npu.npu_ready) {
-                        nNodes.push(makeBadge('ok', _('ZTE NPU Ready (%d HW flows)').format(npu.total_hw_flows || 0)));
+                        nNodes.push(makeBadge('ok', _('NPU Ready (%d flows)').format(npu.total_hw_flows || 0)));
                     } else {
-                        nNodes.push(makeBadge('warn', _('ZTE NPU Initializing')));
+                        nNodes.push(makeBadge('warn', _('NPU Initializing')));
                     }
                     nNodes.push(' ');
                     if (npu.fw4_hw_offload) {
-                        nNodes.push(makeBadge('info', _('fw4 HW Offload Active')));
+                        nNodes.push(makeBadge('info', _('fw4 Offload On')));
                     } else {
-                        nNodes.push(makeBadge('warn', _('fw4 HW Offload Off')));
+                        nNodes.push(makeBadge('warn', _('fw4 Offload Off')));
                         nNodes.push(' ');
                         nNodes.push(E('button', {
                             'type': 'button',
@@ -417,16 +417,12 @@ return view.extend({
                             }, this)
                         }, _('Enable HW Offload')));
                     }
-                    if (npu.seddr_avail) {
-                        nNodes.push(' ');
-                        nNodes.push(makeBadge('info', _('SE-DDR Arena (%d KB · 0 Linux RAM)').format(npu.seddr_arena_kb || 4096)));
-                    }
                 } else {
-                    nNodes.push(makeBadge('muted', _('Standard Netfilter Fastpath (non-NPU target)')));
+                    nNodes.push(makeBadge('muted', _('Software Fastpath')));
                 }
                 if (npu.prism_enabled || npu.prism_tun_active) {
                     nNodes.push(' ');
-                    nNodes.push(makeBadge('err', _('Warning: Prism is active simultaneously; disable one to avoid routing/DNS conflicts')));
+                    nNodes.push(makeBadge('err', _('Prism is also active — disable one to avoid conflicts')));
                 }
                 dom.content(npuEl, nNodes);
             }
@@ -512,19 +508,17 @@ return view.extend({
             var domainEl = container.querySelector('#domain-direct-status');
             if (domainEl) {
                 dom.content(domainEl, status.domain_dns_running
-                    ? _('Running; %d cached IPv4 / %d cached IPv6 addresses').format(status.domain_cached_ips || 0, status.domain_cached_ipv6 || 0)
-                    : _('Disabled or DNS bridge inactive'));
+                    ? _('Running (%d IPv4 / %d IPv6 cached)').format(status.domain_cached_ips || 0, status.domain_cached_ipv6 || 0)
+                    : _('Inactive'));
             }
 
             var abEl = container.querySelector('#adblock-live-status');
             if (abEl) {
                 var abNodes = [];
-                var storeLabel = (ab.storage === 'seddr' || ab.storage === 'seddr_merged')
-                    ? _('SE-DDR Reserved Memory (0 KiB Linux RAM)')
-                    : (ab.storage === 'tmpfs' ? _('tmpfs Shared Memory') : _('Not compiled yet'));
+                var storeLabel = (ab.storage === 'tmpfs') ? _('CPU RAM') : _('Not compiled');
                 abNodes.push(makeBadge(ab.enabled ? 'ok' : 'muted', ab.enabled ? _('Enabled') : _('Disabled')));
-                abNodes.push(' ' + _('%d block rules / %d whitelist (%s)').format(ab.rules || 0, ab.allows || 0, storeLabel));
-                abNodes.push(' · ' + _('Blocked queries: %d / %d').format(ab.hits || 0, ab.queries_total || 0));
+                abNodes.push(' ' + _('%d rules / %d allowed (%s)').format(ab.rules || 0, ab.allows || 0, storeLabel));
+                abNodes.push(' · ' + _('Blocked: %d / %d').format(ab.hits || 0, ab.queries_total || 0));
                 if (ab.last_success) {
                     abNodes.push(' · ' + _('Updated') + ': ' + new Date(ab.last_success * 1000).toLocaleString());
                 }
@@ -536,7 +530,7 @@ return view.extend({
                     'click': L.bind(function() {
                         this.openRecentBlockedModal(map, ab.recent_blocked || []);
                     }, this)
-                }, _('Recent Blocked / Whitelist')));
+                }, _('Recent Blocked')));
                 dom.content(abEl, abNodes);
             }
 
@@ -545,13 +539,13 @@ return view.extend({
                 var health = status.health || {};
                 var labels = {
                     healthy: _('Healthy'),
-                    inactive: _('FlowProxy is stopped'),
-                    disabled: _('Automatic fallback is disabled'),
-                    checking_device: _('Device check is failing; waiting for the failure threshold'),
-                    checking_node: _('Proxy internet check is failing; waiting for the failure threshold'),
-                    paused_device: _('Device unavailable; direct routing is active'),
-                    paused_node: _('Proxy internet unavailable; direct routing is active'),
-                    device_unreachable: _('Device unavailable; device fallback is disabled')
+                    inactive: _('Stopped'),
+                    disabled: _('Fallback disabled'),
+                    checking_device: _('Proxy probe failing...'),
+                    checking_node: _('Internet probe failing...'),
+                    paused_device: _('Proxy offline (direct fallback)'),
+                    paused_node: _('Proxy internet down (direct fallback)'),
+                    device_unreachable: _('Proxy offline (fallback disabled)')
                 };
                 var text = labels[health.state] || _('Waiting for health checks');
                 if (health.checked_at) text += ' · ' + new Date(health.checked_at * 1000).toLocaleTimeString();
@@ -634,7 +628,7 @@ return view.extend({
             reader.readAsText(file);
         });
         ui.showModal(_('Import configuration'), [
-            E('p', {}, _('Import replaces all saved FlowProxy settings, rules and lists (compatible with v1 and v2 backups). Rules are validated first; an apply failure restores the previous configuration.')),
+            E('p', {}, _('Replaces all saved settings, rules, and lists. Changes are validated before applying.')),
             input, error,
             E('div', { 'class': 'button-row' }, [ E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'type': 'button', 'click': ui.hideModal }, _('Cancel')), button ])
         ], 'cbi-modal');
@@ -649,7 +643,7 @@ return view.extend({
 
         /* Pure English brand name "FlowProxy" matching Prism & Lumen */
         m = new form.Map('flowproxy', 'FlowProxy',
-            _('NPU-accelerated traffic diversion and zero-overhead SE-DDR DNS/AdBlock gateway. Changes take effect automatically upon clicking "Save & Apply".'));
+            _('Transparent sidecar gateway routing with DNS diversion and AdBlock. Direct traffic uses NPU hardware offload; DNS and AdBlock run on CPU.'));
 
         if (!document.getElementById('flowproxy-style')) {
             document.head.appendChild(E('style', { id: 'flowproxy-style' }, [
@@ -688,11 +682,11 @@ return view.extend({
         o.rawhtml = true;
         o.cfgvalue = function() { return '<div id="service-status"><em class="spinning">' + _('checking...') + '</em></div>'; };
 
-        o = s.taboption('settings', form.DummyValue, '_npu_status', _('NPU & Hardware Offload'));
+        o = s.taboption('settings', form.DummyValue, '_npu_status', _('Hardware Offload'));
         o.rawhtml = true;
         o.cfgvalue = function() { return '<div id="npu-accel-status">-</div>'; };
 
-        o = s.taboption('settings', form.DummyValue, '_dns_status', _('DNS & Filter Bridge'));
+        o = s.taboption('settings', form.DummyValue, '_dns_status', _('DNS & AdBlock'));
         o.rawhtml = true;
         o.cfgvalue = function() { return '<div id="dns-status">-</div>'; };
 
@@ -718,22 +712,22 @@ return view.extend({
         });
         o.default = 'auto'; o.rmempty = false;
 
-        o = s.taboption('settings', form.ListValue, 'ipv6_mode', _('IPv6 strategy & NPU fastpath'));
-        o.value('bypass', _('Native IPv6 Direct (100% ZTE NPU 2.5G/10G HW offload, default)'));
-        o.value('aaaa_filter', _('Smart Dual-Stack (Keep CN IPv6 NPU Direct / Filter Proxy AAAA & HTTPS)'));
-        o.value('divert', _('Full Dual-Stack Diversion (IPv4 + IPv6 sidecar gateway)'));
+        o = s.taboption('settings', form.ListValue, 'ipv6_mode', _('IPv6 mode'));
+        o.value('bypass', _('Native IPv6 Direct (default)'));
+        o.value('aaaa_filter', _('Smart Dual-Stack (CN IPv6 direct, filter proxy AAAA)'));
+        o.value('divert', _('Full Dual-Stack (divert IPv4 + IPv6)'));
         o.default = 'bypass'; o.rmempty = false;
-        o.description = _('Smart Dual-Stack keeps native IPv6 hardware acceleration for domestic traffic while preventing foreign AAAA/HTTPS ipv6hint leaks on IPv4-only sidecars.');
+        o.description = _('Smart Dual-Stack keeps domestic IPv6 direct while preventing IPv6 leaks on IPv4-only gateways.');
 
         o = s.taboption('settings', form.Value, 'proxy_server_ipv6_addr', _('Proxy server IPv6 address'));
         o.depends('ipv6_mode', 'divert');
         o.placeholder = 'fe80::2 or fd00::2';
-        o.description = _('Use the sidecar Link-Local (fe80::...) or ULA (fd00::...) address so WAN PPPoE prefix rotation never interrupts IPv6 diversion.');
+        o.description = _('Prefer a link-local (fe80::) or ULA (fd00::) address so WAN prefix changes do not break routing.');
 
-        o = s.taboption('settings', form.ListValue, 'lan_filter_mode', _('LAN device diversion mode'));
-        o.value('all', _('Global mode (divert all LAN devices except bypass rules)'));
-        o.value('blacklist', _('Blacklist mode (selected devices bypass directly via NPU)'));
-        o.value('whitelist', _('Whitelist mode (only selected devices use FlowProxy)'));
+        o = s.taboption('settings', form.ListValue, 'lan_filter_mode', _('LAN device mode'));
+        o.value('all', _('All devices (except bypass list)'));
+        o.value('blacklist', _('Blacklist (listed devices bypass)'));
+        o.value('whitelist', _('Whitelist (only listed devices proxy)'));
         o.default = 'all'; o.rmempty = false;
 
         o = s.taboption('settings', form.Button, '_pick_lan_hosts', _('Quick device selector'));
@@ -745,10 +739,10 @@ return view.extend({
             return self.openLanHostPicker(m, defTarget);
         };
 
-        o = s.taboption('settings', form.ListValue, 'dport_mode', _('Proxied destination ports'));
+        o = s.taboption('settings', form.ListValue, 'dport_mode', _('Destination ports'));
         o.value('all', _('All TCP & UDP ports'));
-        o.value('common', _('Common Web ports only (80, 443, 8080, 8443 — P2P/BT direct via NPU)'));
-        o.value('custom', _('Custom destination port list'));
+        o.value('common', _('Web ports only (80, 443, 8080, 8443)'));
+        o.value('custom', _('Custom ports'));
         o.default = 'all'; o.rmempty = false;
 
         o = s.taboption('settings', form.DynamicList, 'proxy_dports', _('Custom proxied ports'));
@@ -758,11 +752,11 @@ return view.extend({
 
         o = s.taboption('settings', form.Flag, 'quic_drop_enabled', _('Block proxied QUIC (UDP/443)'));
         o.default = '0'; o.rmempty = false;
-        o.description = _('Drops UDP/443 only for foreign proxied flows so browsers instantaneously switch to TCP/443 TLS; domestic direct QUIC remains hardware-offloaded.');
+        o.description = _('Drops proxied UDP/443 so browsers fall back to TCP/443; direct traffic is unaffected.');
 
-        o = s.taboption('settings', form.Flag, 'dns_hijack_enabled', _('Intercept LAN port 53 DNS'));
+        o = s.taboption('settings', form.Flag, 'dns_hijack_enabled', _('Hijack LAN DNS (port 53)'));
         o.default = '0'; o.rmempty = false;
-        o.description = _('Redirects hardcoded LAN DNS queries (8.8.8.8:53) to router DNS while automatically exempting the sidecar gateway itself to prevent loops.');
+        o.description = _('Redirects LAN port 53 queries to router DNS (exempts the proxy gateway).');
 
         // =====================================================================
         // Form Save Validation (Trap-Free Pre-Flight Checks)
@@ -861,32 +855,32 @@ return view.extend({
             return (!val || String(val).trim() === '' || isValidHttpUrl(val)) ? true : _('Invalid HTTP/HTTPS download URL.');
         };
 
-        o = s.taboption('policy', form.Value, 'github_proxy', _('GitHub mirror acceleration prefix'));
+        o = s.taboption('policy', form.Value, 'github_proxy', _('GitHub mirror'));
         o.placeholder = 'https://ghfast.top';
-        o.description = _('Optional mirror prefix applied strictly to github.com and raw.githubusercontent.com rule downloads (Apple, Chnroute, AdBlock).');
-        o.value('', _('Direct connection (disabled)'));
+        o.description = _('Prefix for github.com and raw.githubusercontent.com rule downloads.');
+        o.value('', _('Direct (disabled)'));
         o.value('https://ghfast.top', 'https://ghfast.top');
         o.value('https://gh-proxy.com', 'https://gh-proxy.com');
         o.validate = validateOptionalUrl;
 
-        o = s.taboption('policy', form.Flag, 'apple_ip_direct_enabled', _('Direct Apple service IP ranges'));
+        o = s.taboption('policy', form.Flag, 'apple_ip_direct_enabled', _('Direct Apple IPs'));
         o.rmempty = false;
-        o.description = _('Bypass the proxy for Apple IPv4/IPv6 ranges via NPU hardware offload.');
+        o.description = _('Bypass proxy for Apple IPv4/IPv6 ranges.');
 
-        o = s.taboption('policy', form.Value, 'apple_ip_url', _('Custom Apple IP list URL'));
+        o = s.taboption('policy', form.Value, 'apple_ip_url', _('Custom Apple IP URL'));
         o.depends('apple_ip_direct_enabled', '1');
-        o.placeholder = 'https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Apple/Apple.list';
-        o.description = _('Leave empty to use the default Apple feed, or specify any custom Clash .list / plain CIDR URL.');
+        o.placeholder = _('Leave empty for default');
+        o.description = _('Supports Clash .list or plain CIDR format.');
         o.validate = validateOptionalUrl;
 
-        o = s.taboption('policy', form.Flag, 'microsoft_ip_direct_enabled', _('Direct Microsoft service IP ranges (Microsoft 365)'));
+        o = s.taboption('policy', form.Flag, 'microsoft_ip_direct_enabled', _('Direct Microsoft 365 IPs'));
         o.rmempty = false;
-        o.description = _('Bypass the proxy for Microsoft 365 Worldwide and China IPv4/IPv6 ranges.');
+        o.description = _('Bypass proxy for Microsoft 365 global and China ranges.');
 
-        o = s.taboption('policy', form.Value, 'microsoft_ip_url', _('Custom Microsoft 365 IP list URL'));
+        o = s.taboption('policy', form.Value, 'microsoft_ip_url', _('Custom Microsoft 365 IP URL'));
         o.depends('microsoft_ip_direct_enabled', '1');
-        o.placeholder = _('Default: Official endpoints.office.com (Worldwide + China JSON)');
-        o.description = _('Leave empty to query official Microsoft 365 JSON endpoints, or enter a custom JSON / Clash .list / CIDR URL.');
+        o.placeholder = _('Leave empty for official endpoint');
+        o.description = _('Supports Microsoft JSON, Clash .list, or plain CIDR.');
         o.validate = validateOptionalUrl;
 
         o = s.taboption('policy', form.DummyValue, '_service_ip_status', _('Service IP rules'));
@@ -896,23 +890,23 @@ return view.extend({
         o = s.taboption('policy', form.Button, '_update_service_ips', _('Update service IP rules'));
         o.inputtitle = _('Update now'); o.inputstyle = 'apply';
         o.onclick = function() {
-            return self.runAsyncUpdateModal(m, 'service_ips', '', '', _('Downloading and verifying Apple / Microsoft 365 IP ranges...'));
+            return self.runAsyncUpdateModal(m, 'service_ips', '', '', _('Updating Apple / Microsoft 365 IP ranges...'));
         };
 
-        o = s.taboption('policy', form.Flag, 'domain_direct_enabled', _('Enable direct domains'));
+        o = s.taboption('policy', form.Flag, 'domain_direct_enabled', _('Direct domains'));
         o.rmempty = false;
-        o.description = _('Matching domains are resolved directly and their IPv4/IPv6 addresses enter NPU direct fastpath.');
+        o.description = _('Resolve matching domains locally and route their IPs directly.');
 
-        o = s.taboption('policy', form.DynamicList, 'direct_domain_suffix', _('DomainSuffix'));
+        o = s.taboption('policy', form.DynamicList, 'direct_domain_suffix', _('Domain suffix'));
         o.depends('domain_direct_enabled', '1'); o.placeholder = 'example.com';
-        o.description = _('Matches the domain itself and all subdomains (O(1) hash lookup).');
+        o.description = _('Matches the domain and all its subdomains.');
         o.validate = function(sid, value) {
             if (!value) return true;
             var name = value.toLowerCase().replace(/^(\*\.|\+\.)/, '').replace(/\.$/, '');
             return name.length <= 253 && /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*$/.test(name) ? true : _('Enter a domain name without a URL scheme, path or port.');
         };
 
-        o = s.taboption('policy', form.DynamicList, 'direct_domain_keyword', _('DomainKeyword'));
+        o = s.taboption('policy', form.DynamicList, 'direct_domain_keyword', _('Domain keyword'));
         o.depends('domain_direct_enabled', '1'); o.placeholder = 'tracker';
         o.validate = function(sid, value) {
             return !value || (value.length <= 253 && /^[a-z0-9_.-]+$/i.test(value)) ? true : _('Use letters, digits, dots, underscores or hyphens.');
@@ -997,7 +991,7 @@ return view.extend({
                                         ui.addTimeLimitedNotification(null, E('p', _('Master switch updated.')), 2500, 'notice');
                                     }
                                 }),
-                                E('span', {}, _('enable protocol'))
+                                E('span', {}, _('Enable protocol'))
                             ])
                         ]);
                         dom.content(titleEl, [ headerRow, createTemplateButtons() ]);
@@ -1018,8 +1012,8 @@ return view.extend({
                     'click': function() {
                         showConfirmModal(
                             _('Reset Rule Templates'),
-                            _('this will delete ALL current %s rules and generate default templates. are you sure?').format(label),
-                            _('reset %s templates').format(label),
+                            _('Delete all current %s rules and restore defaults?').format(label),
+                            _('Reset %s Rules').format(label),
                             function() {
                                 uci.sections('flowproxy', type).forEach(function(r) { uci.remove('flowproxy', r['.name']); });
                                 var defs = [
@@ -1040,7 +1034,7 @@ return view.extend({
                             }
                         );
                     }
-                }, _('reset %s templates').format(label));
+                }, _('Reset %s Rules').format(label));
                 node.appendChild(resetBtn);
                 return node;
             };
@@ -1110,16 +1104,16 @@ return view.extend({
         };
 
         var predefined = [
-            { id: 'no_proxy_src_mac', name: _('no_proxy_src_mac'), type: 'macaddr' },
-            { id: 'proxy_src_mac', name: _('proxy_src_mac'), type: 'macaddr' },
-            { id: 'no_proxy_src_ip_v4', name: _('no_proxy_src_ip_v4'), type: 'or(ip4addr, cidr4)' },
-            { id: 'proxy_src_ip_v4', name: _('proxy_src_ip_v4'), type: 'or(ip4addr, cidr4)' },
-            { id: 'no_proxy_dst_ip_v4', name: _('no_proxy_dst_ip_v4'), type: 'or(ip4addr, cidr4)' },
-            { id: 'no_proxy_src_ip_v6', name: _('no_proxy_src_ip_v6'), type: 'or(ip6addr, cidr6)' },
-            { id: 'proxy_src_ip_v6', name: _('proxy_src_ip_v6'), type: 'or(ip6addr, cidr6)' },
-            { id: 'no_proxy_dst_ip_v6', name: _('no_proxy_dst_ip_v6'), type: 'or(ip6addr, cidr6)' },
-            { id: 'no_proxy_dst_tcp_ports', name: _('no_proxy_dst_tcp_ports'), type: 'or(port, portrange)' },
-            { id: 'no_proxy_dst_udp_ports', name: _('no_proxy_dst_udp_ports'), type: 'or(port, portrange)' }
+            { id: 'no_proxy_src_mac', name: _('Bypass Source MAC'), type: 'macaddr' },
+            { id: 'proxy_src_mac', name: _('Proxy Source MAC'), type: 'macaddr' },
+            { id: 'no_proxy_src_ip_v4', name: _('Bypass Source IPv4'), type: 'or(ip4addr, cidr4)' },
+            { id: 'proxy_src_ip_v4', name: _('Proxy Source IPv4'), type: 'or(ip4addr, cidr4)' },
+            { id: 'no_proxy_dst_ip_v4', name: _('Bypass Dest IPv4'), type: 'or(ip4addr, cidr4)' },
+            { id: 'no_proxy_src_ip_v6', name: _('Bypass Source IPv6'), type: 'or(ip6addr, cidr6)' },
+            { id: 'proxy_src_ip_v6', name: _('Proxy Source IPv6'), type: 'or(ip6addr, cidr6)' },
+            { id: 'no_proxy_dst_ip_v6', name: _('Bypass Dest IPv6'), type: 'or(ip6addr, cidr6)' },
+            { id: 'no_proxy_dst_tcp_ports', name: _('Bypass TCP Ports'), type: 'or(port, portrange)' },
+            { id: 'no_proxy_dst_udp_ports', name: _('Bypass UDP Ports'), type: 'or(port, portrange)' }
         ];
         predefined.forEach(function(p) {
             var sl = s.taboption('lists', form.SectionValue, '_list_' + p.id, form.NamedSection, p.id, 'nftset', p.name + ' (@' + p.id + ')');
@@ -1128,13 +1122,13 @@ return view.extend({
         });
 
         [
-            { id: 'private_dst_ip_v4', label: _('private_dst_ip_v4'), dtype: 'cidr4' },
-            { id: 'private_dst_ip_v6', label: _('private_dst_ip_v6'), dtype: 'cidr6' }
+            { id: 'private_dst_ip_v4', label: _('Private IPv4'), dtype: 'cidr4' },
+            { id: 'private_dst_ip_v6', label: _('Private IPv6'), dtype: 'cidr6' }
         ].forEach(function(priv) {
             var sp = s.taboption('lists', form.SectionValue, '_list_' + priv.id, form.NamedSection, priv.id, 'nftset', priv.label + ' (@' + priv.id + ')');
             sp.subsection.option(form.Flag, 'enabled', _('Enabled')).default = '1';
-            sp.subsection.option(form.Flag, 'auto_generate', _('auto_generate')).default = '1';
-            var eo = sp.subsection.option(form.DynamicList, 'elements', _('elements'));
+            sp.subsection.option(form.Flag, 'auto_generate', _('Auto-generate')).default = '1';
+            var eo = sp.subsection.option(form.DynamicList, 'elements', _('Elements'));
             eo.datatype = priv.dtype; eo.depends('auto_generate', '0');
         });
 
@@ -1157,9 +1151,9 @@ return view.extend({
             var urlOpt = sc.subsection.option(form.Value, 'download_url', _('Download URL'));
             (presetUrls || []).forEach(function(u) { urlOpt.value(u[0], u[1]); });
 
-            var auOpt = sc.subsection.option(form.Flag, 'auto_update', _('Automatic scheduled update'));
+            var auOpt = sc.subsection.option(form.Flag, 'auto_update', _('Scheduled update'));
             auOpt.default = '1'; auOpt.rmempty = false;
-            auOpt.description = _('Periodically download, validate CIDRs and nftables syntax, atomically replace the list, and hot-reload without interrupting connections.');
+            auOpt.description = _('Periodically download, validate, and hot-reload the list.');
 
             var ivOpt = sc.subsection.option(form.ListValue, 'update_interval', _('Update interval'));
             ivOpt.value('24', _('Daily (every 24 hours)'));
@@ -1169,13 +1163,13 @@ return view.extend({
             ivOpt.default = '168'; ivOpt.rmempty = false;
             ivOpt.depends('auto_update', '1');
 
-            var stOpt = sc.subsection.option(form.DummyValue, '_status_' + secId, _('Chnroute status'));
+            var stOpt = sc.subsection.option(form.DummyValue, '_status_' + secId, _('List status'));
             stOpt.rawhtml = true;
             stOpt.cfgvalue = function() { return '<div id="list-status-' + secId + '">-</div>'; };
 
             urlOpt.validate = validateOptionalUrl;
 
-            var btnOpt = sc.subsection.option(form.Button, '_dl_' + secId, _('Update Chnroute'));
+            var btnOpt = sc.subsection.option(form.Button, '_dl_' + secId, _('Update list'));
             btnOpt.inputtitle = _('Update now');
             btnOpt.inputstyle = 'apply';
             btnOpt.onclick = function(ev, sid) {
@@ -1183,17 +1177,17 @@ return view.extend({
                 var path = fpOpt.formvalue(sid) || uci.get('flowproxy', sid, 'file_path') || defaultPath;
                 if (!url) { ui.addNotification(null, E('p', _('Please set download_url first')), 'error'); return; }
                 if (!isValidHttpUrl(url)) { ui.addNotification(null, E('p', _('Invalid HTTP/HTTPS download URL.')), 'error'); return; }
-                return self.runAsyncUpdateModal(m, secId, url, path, _('Downloading, validating and reloading @%s...').format(secId));
+                return self.runAsyncUpdateModal(m, secId, url, path, _('Updating @%s...').format(secId));
             };
         };
 
-        addManagedFileSet('chnroute_dst_ip_v4', _('chnroute_dst_ip_v4'), '/usr/share/flowproxy/chnroute.txt', status.chnroute, [
+        addManagedFileSet('chnroute_dst_ip_v4', _('China IPv4'), '/usr/share/flowproxy/chnroute.txt', status.chnroute, [
             ['https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt', 'mayaxcn/china-ip-list (IPv4)'],
             ['https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt', '17mon/china_ip_list (IPv4)'],
             ['https://ispip.clang.cn/all_cn_cidr.txt', 'ispip.clang.cn (Direct CN IPv4)']
         ]);
 
-        addManagedFileSet('chnroute_dst_ip_v6', _('chnroute_dst_ip_v6'), '/etc/flowproxy/chnroute6.txt', status.chnroute6, [
+        addManagedFileSet('chnroute_dst_ip_v6', _('China IPv6'), '/etc/flowproxy/chnroute6.txt', status.chnroute6, [
             ['https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute_v6.txt', 'mayaxcn/china-ip-list (IPv6)'],
             ['https://ispip.clang.cn/all_cn_ipv6.txt', 'ispip.clang.cn (Direct CN IPv6)']
         ]);
@@ -1217,7 +1211,7 @@ return view.extend({
         var cUrlOpt = sg.subsection.option(form.Value, 'download_url', _('Download URL'));
         cUrlOpt.placeholder = 'https://...';
         cUrlOpt.validate = validateOptionalUrl;
-        var cAuOpt = sg.subsection.option(form.Flag, 'auto_update', _('Automatic scheduled update'));
+        var cAuOpt = sg.subsection.option(form.Flag, 'auto_update', _('Scheduled update'));
         cAuOpt.default = '0'; cAuOpt.modalonly = true;
         var cIvOpt = sg.subsection.option(form.ListValue, 'update_interval', _('Update interval'));
         cIvOpt.value('24', _('Daily (every 24 hours)'));
@@ -1242,40 +1236,40 @@ return view.extend({
                 ui.addNotification(null, E('p', _('Invalid HTTP/HTTPS download URL.')), 'error');
                 return;
             }
-            return self.runAsyncUpdateModal(m, sid, url, path, _('Downloading, validating and reloading @%s...').format(sid));
+            return self.runAsyncUpdateModal(m, sid, url, path, _('Updating @%s...').format(sid));
         };
 
         // =====================================================================
-        // 5. AdBlock Tab (Zero-Linux-RAM SE-DDR O(1) Hash Engine)
+        // 5. AdBlock Tab
         // =====================================================================
-        o = s.taboption('adblock', form.DummyValue, '_adblock_status', _('AdBlock Engine Status'));
+        o = s.taboption('adblock', form.DummyValue, '_adblock_status', _('AdBlock Status'));
         o.rawhtml = true;
         o.cfgvalue = function() { return '<div id="adblock-live-status">-</div>'; };
 
-        o = s.taboption('adblock', form.Flag, 'adblock_enabled', _('Enable ultra-low-overhead AdBlock'));
+        o = s.taboption('adblock', form.Flag, 'adblock_enabled', _('Enable DNS AdBlock'));
         o.default = '0'; o.rmempty = false;
-        o.description = _('Compiles multi-format adblists into a pruned 64-bit hash table inside ZTE SE-DDR reserved memory (0 KiB Linux heap / 0 dnsmasq bloat, ~150 ns lookup).');
+        o.description = _('Blocks ad domains and CNAME trackers in CPU RAM (does not use NPU).');
 
-        o = s.taboption('adblock', form.ListValue, 'adblock_response', _('Blocked query response'));
-        o.value('nxdomain', _('NXDOMAIN (recommended, stops client retries immediately)'));
-        o.value('zero_ip', _('Null IP (0.0.0.0 for A / :: for AAAA)'));
+        o = s.taboption('adblock', form.ListValue, 'adblock_response', _('Block response'));
+        o.value('nxdomain', _('NXDOMAIN (recommended)'));
+        o.value('zero_ip', _('Zero IP (0.0.0.0 / ::)'));
         o.default = 'nxdomain'; o.rmempty = false;
 
-        o = s.taboption('adblock', form.DynamicList, 'adblock_urls', _('Custom adblist subscription URLs'));
+        o = s.taboption('adblock', form.DynamicList, 'adblock_urls', _('Subscription URLs'));
         o.placeholder = 'https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt';
-        o.description = _('Supports AdGuard/ABP (||domain^ & @@||allow^), hosts (0.0.0.0 domain), dnsmasq (address=/domain/), and plain domain-list formats.');
-        o.value('https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt', 'anti-AD (Recommended CN/Global domains)');
-        o.value('https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt', 'AdGuard DNS Filter (ABP syntax)');
-        o.value('https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts', 'StevenBlack Unified Hosts');
+        o.description = _('Supports AdGuard/ABP, hosts, dnsmasq, and plain domain lists.');
+        o.value('https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt', 'anti-AD (CN/Global)');
+        o.value('https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt', 'AdGuard DNS Filter');
+        o.value('https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts', 'StevenBlack Hosts');
 
-        o = s.taboption('adblock', form.DynamicList, 'adblock_custom_domains', _('Custom blocked domains'));
+        o = s.taboption('adblock', form.DynamicList, 'adblock_custom_domains', _('Blocked domains'));
         o.placeholder = 'ads.example.com';
 
-        o = s.taboption('adblock', form.DynamicList, 'adblock_whitelist', _('Custom whitelisted domains'));
+        o = s.taboption('adblock', form.DynamicList, 'adblock_whitelist', _('Whitelist domains'));
         o.placeholder = 'api.example.com';
-        o.description = _('Whitelisted domains and their subdomains always bypass AdBlock, even if a parent domain is blocked by a subscription.');
+        o.description = _('Always allowed (including subdomains), overriding subscriptions.');
 
-        o = s.taboption('adblock', form.Flag, 'adblock_auto_update', _('Automatic scheduled update'));
+        o = s.taboption('adblock', form.Flag, 'adblock_auto_update', _('Scheduled update'));
         o.default = '1'; o.rmempty = false;
 
         o = s.taboption('adblock', form.ListValue, 'adblock_update_interval', _('Update interval'));
@@ -1286,14 +1280,14 @@ return view.extend({
         o.default = '72'; o.rmempty = false;
         o.depends('adblock_auto_update', '1');
 
-        o = s.taboption('adblock', form.Button, '_adblock_update_now', _('Update & compile AdBlock rules'));
-        o.inputtitle = _('Update & hot-reload now');
+        o = s.taboption('adblock', form.Button, '_adblock_update_now', _('Update rules'));
+        o.inputtitle = _('Update now');
         o.inputstyle = 'apply';
         o.onclick = function() {
-            return self.runAsyncUpdateModal(m, 'adblock', '', '', _('Downloading adblist feeds, pruning subdomains and compiling into SE-DDR...'));
+            return self.runAsyncUpdateModal(m, 'adblock', '', '', _('Updating and compiling AdBlock rules...'));
         };
 
-        o = s.taboption('adblock', form.DummyValue, '_adblock_tester', _('Domain diagnostic test'));
+        o = s.taboption('adblock', form.DummyValue, '_adblock_tester', _('Test domain'));
         o.render = function() {
             var input = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'doubleclick.net', 'style': 'max-width:260px; margin-right:8px;' });
             var out = E('span', { 'style': 'margin-left:10px;' }, '');
@@ -1315,33 +1309,29 @@ return view.extend({
                         }
                     });
                 }
-            }, _('Test Domain'));
+            }, _('Test'));
             return E('div', { 'class': 'cbi-value' }, [
-                E('label', { 'class': 'cbi-value-title' }, _('Test AdBlock lookup')),
+                E('label', { 'class': 'cbi-value-title' }, _('Test domain')),
                 E('div', { 'class': 'cbi-value-field' }, [ input, btn, out ])
             ]);
         };
 
         // =====================================================================
-        // 6. Advanced Tab (NPU/SE-DDR Tuning + Watchdog Fallback + Backup/Import)
+        // 6. Advanced Tab
         // =====================================================================
-        o = s.taboption('advanced', form.Flag, 'npu_offload_assist', _('Auto-enable ZTE NPU hardware flow offload'));
+        o = s.taboption('advanced', form.Flag, 'npu_offload_assist', _('Auto-enable NPU offload'));
         o.default = '1'; o.rmempty = false;
-        o.description = _('Automatically enables fw4 hardware flow offloading when ZTE NPU silicon is ready so direct IPv4/IPv6 flows and sidecar WAN tunnels run at 2.5G/10G wire speed.');
+        o.description = _('Enables fw4 hardware flow offload when ZTE NPU is available.');
 
-        o = s.taboption('advanced', form.Flag, 'seddr_enable', _('Use ZTE SE-DDR reserved memory arena'));
-        o.default = '1'; o.rmempty = false;
-        o.description = _('Maps unused Slice 6 (0x91000000 + 28 MiB) physical reserved memory for AdBlock hash tables and telemetry with zero Linux RAM usage.');
-
-        o = s.taboption('advanced', form.ListValue, 'ct_fastpath', _('Conntrack first-packet memoization'));
-        o.value('auto', _('Auto (enable when per-rule debug counters are off, recommended)'));
-        o.value('1', _('Always enabled (highest slow-path efficiency)'));
-        o.value('0', _('Disabled (evaluate all sets on every non-offloaded packet)'));
+        o = s.taboption('advanced', form.ListValue, 'ct_fastpath', _('Conntrack fastpath'));
+        o.value('auto', _('Auto (recommended)'));
+        o.value('1', _('Always on'));
+        o.value('0', _('Disabled'));
         o.default = 'auto'; o.rmempty = false;
 
-        o = s.taboption('advanced', form.Flag, 'tcp_mss_clamp', _('Clamp TCP MSS to route MTU'));
+        o = s.taboption('advanced', form.Flag, 'tcp_mss_clamp', _('TCP MSS clamping'));
         o.default = '1'; o.rmempty = false;
-        o.description = _('Prevents PMTU blackholes when LAN clients (MTU 1500) forward through a sidecar over PPPoE WAN (MTU 1492).');
+        o.description = _('Prevents MTU issues over PPPoE or tunnel links.');
 
         o = s.taboption('advanced', form.Value, 'traffic_mark', _('Traffic Mark'));
         o.datatype = 'or(uinteger, hex)'; o.default = '0x666';
@@ -1358,17 +1348,17 @@ return view.extend({
         o = s.taboption('advanced', form.Value, 'rule_priority', _('Rule Priority'));
         o.datatype = 'and(uinteger,range(0, 4294967295))'; o.default = '10000';
 
-        o = s.taboption('advanced', form.Flag, 'device_fallback_enabled', _('Fallback when the proxy device is unavailable'));
+        o = s.taboption('advanced', form.Flag, 'device_fallback_enabled', _('Fallback when proxy is unreachable'));
         o.default = '1'; o.rmempty = false;
-        o.description = _('Restore direct routing and original router DNS when the sidecar device or DNS bridge is unavailable, and suppress ICMP Redirects so clients recover immediately.');
+        o.description = _('Restores direct routing and router DNS if the proxy device goes offline.');
 
-        o = s.taboption('advanced', form.ListValue, 'device_probe_mode', _('Device probe mode'));
-        o.value('arp', _('ARP / NDP / Ping (L2/L3, universal for transparent gateways)'));
-        o.value('socks5', _('ARP / Ping + SOCKS5 port handshake'));
+        o = s.taboption('advanced', form.ListValue, 'device_probe_mode', _('Probe method'));
+        o.value('arp', _('ARP / Ping'));
+        o.value('socks5', _('SOCKS5 handshake'));
         o.default = 'arp'; o.rmempty = false;
         o.depends('device_fallback_enabled', '1');
 
-        o = s.taboption('advanced', form.Flag, 'node_fallback_enabled', _('Fallback when proxy internet access is unavailable'));
+        o = s.taboption('advanced', form.Flag, 'node_fallback_enabled', _('Fallback when proxy internet fails'));
         o.default = '0'; o.rmempty = false;
 
         o = s.taboption('advanced', form.Value, 'health_socks_port', _('Proxy SOCKS port'));
@@ -1399,7 +1389,7 @@ return view.extend({
 
         o = s.taboption('advanced', form.Button, '_export_config', _('Export configuration'));
         o.inputtitle = _('Download backup'); o.inputstyle = 'action';
-        o.description = _('Export saved settings, dual-stack rules, custom URLs, AdBlock settings and referenced list files.');
+        o.description = _('Download a backup of all settings, rules, and lists.');
         o.onclick = L.bind(this.handleExportConfig, this);
 
         o = s.taboption('advanced', form.Button, '_import_config', _('Import configuration'));
@@ -1470,7 +1460,7 @@ return view.extend({
                         'class': 'cbi-button cbi-button-refresh',
                         'style': 'margin-right: 8px;',
                         'click': function() { loadGeneratedConfig(document, true); }
-                    }, [ _('Refresh Status') ]),
+                    }, [ _('Refresh') ]),
                     E('button', {
                         'type': 'button',
                         'class': 'cbi-button cbi-button-apply',
@@ -1495,7 +1485,7 @@ return view.extend({
                         'type': 'button',
                         'class': 'cbi-button cbi-button-refresh',
                         'click': function() { loadRuntimeConfig(document, true); }
-                    }, [ _('Refresh Status') ])
+                    }, [ _('Refresh') ])
                 ]),
                 E('pre', { 'class': 'nft-code-view', 'id': 'run-code' }, [ _('loading...') ])
             ]);
