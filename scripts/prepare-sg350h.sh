@@ -20,3 +20,6 @@ SMARTDNS_MK="feeds/packages/net/smartdns/Makefile"
 if [ -f "$SMARTDNS_MK" ]; then
   python3 scripts/patch-smartdns-prebuilt.py "$SMARTDNS_MK"
 fi
+
+# SG350H: inject WAN RA /64 as class CU for lan3.444 (odhcp6c)
+python3 scripts/patch-odhcp6c-ra-prefix.py package/network/ipv6/odhcp6c/files/dhcpv6.script

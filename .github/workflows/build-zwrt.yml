@@ -75,6 +75,12 @@ jobs:
         run: |
           ./scripts/prepare-sg350h.sh
 
+      - name: Verify RA prefix injection in source
+        working-directory: /mnt/zwrt
+        run: |
+          grep -q 'RA-PREFIX INJECT' package/network/ipv6/odhcp6c/files/dhcpv6.script
+          grep -q 'class=CU' package/network/ipv6/odhcp6c/files/dhcpv6.script
+
 
       - name: Disable stale patches (already merged upstream)
         working-directory: /mnt/zwrt
@@ -110,6 +116,12 @@ jobs:
         run: |
           make download -j"$(nproc)"
           make -j"$(nproc)" || make -j1 V=s
+
+      - name: Verify RA prefix injection in rootfs
+        working-directory: /mnt/zwrt
+        run: |
+          grep -q 'RA-PREFIX INJECT' build_dir/target-*/root-zte/lib/netifd/dhcpv6.script
+          grep -q 'class=CU' build_dir/target-*/root-zte/lib/netifd/dhcpv6.script
 
       - name: Collect artifacts
         run: |

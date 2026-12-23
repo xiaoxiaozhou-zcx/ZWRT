@@ -60,6 +60,49 @@ setup_interface () {
 		fi
 	done
 
+	# CU RA-PREFIX INJECT: expose WAN RA /64 as a delegated prefix for wan_6
+	if [ "$INTERFACE" = "wan_6" ]; then
+		local raentry raaddr rarest ramask rapref ravalid rapfx radup rap
+		for raentry in $RA_ADDRESSES; do
+			raaddr="${raentry%%/*}"
+			rarest="${raentry#*/}"
+			ramask="${rarest%%,*}"
+			[ "$ramask" = "64" ] || continue
+			rarest="${rarest#*,}"
+			rapref="${rarest%%,*}"
+			ravalid="${rarest#*,}"
+			ravalid="${ravalid%%,*}"
+			rapfx=$(printf '%s\n' "$raaddr" | awk -F: '
+				{
+					line=$0;
+					if (index(line,"::")>0) {
+						split(line,half,"::");
+						if (half[1]=="") nl=0; else nl=split(half[1],a1,":");
+						if (half[2]=="") nr=0; else nr=split(half[2],b1,":");
+						miss=8-nl-nr;
+						out="";
+						for(i=1;i<=nl;i++) out = out (i==1 ? a1[i] : ":" a1[i]);
+						for(i=1;i<=miss;i++) out = out (out=="" ? "0" : ":0");
+						for(i=1;i<=nr;i++) out = out ":" b1[i];
+						line=out;
+					}
+					n=split(line,p,":");
+					if (n==4) { p[5]="0"; p[6]="0"; p[7]="0"; p[8]="0"; n=8; }
+					if (n != 8) exit 1;
+					for(i=1;i<=4;i++) { sub(/^0+/,"",p[i]); if (p[i]=="") p[i]="0" }
+					printf "%s:%s:%s:%s", p[1],p[2],p[3],p[4];
+				}')
+			[ -n "$rapfx" ] || continue
+			case "$rapfx" in 2*|3*) ;; *) continue ;; esac
+			radup=0
+			for rap in $PREFIXES $USERPREFIX; do
+				case "$rap," in "${rapfx}::/64,"*) radup=1 ;; esac
+			done
+			if [ "$radup" = 0 ]; then
+				proto_add_ipv6_prefix "${rapfx}::/64,${rapref},${ravalid},0,0,class=CU"
+			fi
+		done
+	fi
 	for prefix in $USERPREFIX; do
 		proto_add_ipv6_prefix "$prefix"
 	done

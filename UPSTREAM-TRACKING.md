@@ -7,3 +7,7 @@
   `sg350h-dualwan.config`, build/release CI workflows.
 - Vantage theme vendoring has been dropped; `sg350h-defaults` only repairs a
   stale `luci.main.mediaurlbase` and never selects a theme for the user.
+- RA prefix injection: `package/network/ipv6/odhcp6c/files/dhcpv6.script`
+  exposes WAN RA /64 as `class=CU` for `network.CU` / `lan3.444`; ensured in
+  every build by `scripts/patch-odhcp6c-ra-prefix.py` called from
+  `scripts/prepare-sg350h.sh`.
